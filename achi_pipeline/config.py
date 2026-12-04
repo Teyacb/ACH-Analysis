@@ -134,6 +134,9 @@ EDA_DECOMPOSITION = "cvxeda"
 # to this rate first (>= 10 Hz keeps rise times and onsets precise to 0.1 s), then the tonic
 # and phasic parts are put back on the 50 Hz time axis. Not used by "highpass".
 EDA_CVXEDA_FS = 10
+# Stop check after the stage-3 split: tonic below 0 µS, or phasic above this, anywhere in a
+# used baseline / MIST segment outside excluded samples stops the run (the split went wrong).
+PHASIC_MAX_US = 5.0
 SCR_MIN_AMPLITUDE_US = 0.05     # an SCR counts if it rises at least this much from its onset
 SCR_MAX_RISE_S = 5.0            # onset = lowest point in the 5 s before the peak (or since the previous SCR peak)
                                 # SCRs are found on the phasic part from EDA_DECOMPOSITION

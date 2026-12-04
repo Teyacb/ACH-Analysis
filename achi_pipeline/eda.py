@@ -38,14 +38,9 @@ def process_eda(eda_raw: np.ndarray, fs: float, pad_s: float | None = None, meth
     too_fast = slope > C.EDA_MAX_SLOPE_US_PER_S
     flagged = pad_flags(out_of_range | too_fast, pad_s, fs_d)
 
-    # tonic / phasic split (on the clean signal; artifacts masked later when averaging)
-    try:
-        scl, scr = _decompose(clean, fs_d, method, flagged)
-    except ImportError:
-        raise  # e.g. cvxopt not installed: stop rather than silently report zero SCRs
-    except Exception as err:  # keep going; SCL falls back to the clean signal
-        print(f"  EDA decomposition failed ({err}); using low-passed EDA as SCL")
-        scl, scr = clean, np.zeros_like(clean)
+    # tonic / phasic split, with the flagged samples filled in first (see split_tonic_phasic).
+    # Stage 3 repeats this split with the reviewer's decisions.
+    scl, scr = split_tonic_phasic(clean, fs_d, flagged, method)
 
     df = pd.DataFrame({"time_s": t, "eda_raw": raw_d.astype(np.float32), "eda_clean": clean.astype(np.float32),
                        "scl": scl.astype(np.float32), "scr": scr.astype(np.float32), "artifact": flagged,
@@ -68,6 +63,66 @@ def pad_flags(flagged: np.ndarray, pad_s: float, fs: float) -> np.ndarray:
     return flagged
 
 
+def fill_flagged(x: np.ndarray, flagged: np.ndarray) -> np.ndarray:
+    """Replace flagged samples with a straight line between the good samples on either side
+    (before the first / after the last good sample: that sample's value, held flat)."""
+    x = np.asarray(x, dtype=float).copy()
+    flagged = np.asarray(flagged, dtype=bool)
+    if flagged.any() and not flagged.all():
+        i = np.arange(len(x))
+        x[flagged] = np.interp(i[flagged], i[~flagged], x[~flagged])
+    return x
+
+
+def split_tonic_phasic(clean: np.ndarray, fs: float, flagged: np.ndarray,
+                       method: str | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Tonic (SCL) and phasic parts of the clean EDA, with artefacts filled in first.
+
+    An artefact left in the signal does not stay inside its flagged region: cvxEDA explains
+    a sudden jump with a huge phasic burst plus a tonic level far below zero, spread over
+    ~15-20 s on each side (and the 0.05 Hz high-pass rings around it too). Filling the
+    flagged samples with straight lines first keeps the split clean next to the artefact.
+    The filled samples are only a bridge: they stay flagged and are left out of every measure.
+    Both methods get the same filling, so the high-pass sensitivity check stays comparable.
+    """
+    method = C.EDA_DECOMPOSITION if method is None else method
+    filled = fill_flagged(clean, flagged)
+    try:
+        return _decompose(filled, fs, method, flagged)
+    except ImportError:
+        raise  # e.g. cvxopt not installed: stop rather than silently report zero SCRs
+    except Exception as err:  # keep going; SCL falls back to the clean signal
+        print(f"  EDA decomposition failed ({err}); using low-passed EDA as SCL")
+        return filled, np.zeros_like(filled)
+
+
+def check_split(scl: np.ndarray, scr: np.ndarray, time_s: np.ndarray, bad: np.ndarray,
+                segments: pd.DataFrame, real_scr: np.ndarray | None = None) -> pd.DataFrame:
+    """Impossible tonic / phasic values inside the analysed segments, outside excluded samples.
+
+    Tonic below 0 µS cannot happen in skin conductance, and phasic above PHASIC_MAX_US is far
+    larger than a normal SCR; both mean the split went wrong (usually an artefact that was
+    not flagged). segments: run_id, segment, start_s, end_s of the segments that are used.
+    real_scr: samples the reviewer marked not_artifact (a genuine large SCR). The phasic
+    limit is not applied there, because the reviewer has already looked at it; the tonic
+    < 0 check still is. Returns one row per problem stretch (empty = all fine).
+    """
+    too_big = scr > C.PHASIC_MAX_US
+    if real_scr is not None:
+        too_big &= ~np.asarray(real_scr, dtype=bool)
+    problem = ((scl < 0) | too_big) & ~np.asarray(bad, dtype=bool)
+    fs = 1 / (time_s[1] - time_s[0]) if len(time_s) > 1 else 1.0
+    rows = []
+    for _, s in segments.iterrows():
+        in_seg = (time_s >= s["start_s"]) & (time_s <= s["end_s"])
+        for _, sp in _mask_to_spans(problem & in_seg, fs).iterrows():
+            m = (time_s >= sp["start_s"]) & (time_s < sp["end_s"])
+            rows.append({"run_id": s["run_id"], "segment": s["segment"], "start_s": round(sp["start_s"], 1),
+                         "end_s": round(sp["end_s"], 1), "tonic_min_us": round(float(scl[m].min()), 2),
+                         "phasic_max_us": round(float(scr[m].max()), 2)})
+    return pd.DataFrame(rows, columns=["run_id", "segment", "start_s", "end_s", "tonic_min_us", "phasic_max_us"])
+
+
 def _decompose(clean: np.ndarray, fs: float, method: str, flagged: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Split the clean EDA into tonic (SCL) and phasic parts, both at the input rate fs.
 
@@ -82,7 +137,7 @@ def _decompose(clean: np.ndarray, fs: float, method: str, flagged: np.ndarray) -
     k = max(1, int(round(fs / C.EDA_CVXEDA_FS)))
     t = np.arange(len(clean)) / fs
     t_k = t[::k]
-    x = clean[::k]
+    x = np.asarray(clean, dtype=float)[::k]          # cvxopt needs float64
     ok = ~np.asarray(flagged, dtype=bool)[::k]       # samples outside artefact regions
     # z-score first, as in Greco et al.'s (2016) example: cvxEDA's penalty settings (how
     # few responses, how smooth the SCL) were chosen for a signal with mean 0 and SD 1,

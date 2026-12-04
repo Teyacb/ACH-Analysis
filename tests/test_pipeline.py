@@ -169,6 +169,66 @@ def test_phasic_area_keeps_overlapping_scrs_that_the_count_merges():
     assert area[1] == pytest.approx(2 * area[0], rel=0.02)
 
 
+@pytest.mark.parametrize("method", ["cvxeda", "highpass"])
+def test_split_stays_sane_around_a_flagged_artefact(method):
+    # 5 uS level, normal SCRs, and a 0.6 s +8 uS jump at 120 s that the slope rule flags
+    fs = 200
+    t = np.arange(0, 240, 1 / fs)
+    x = np.full(len(t), 5.0)
+    for onset in (30, 60, 100, 150, 190):
+        k = t >= onset
+        x[k] += 0.3 / 0.553 * (np.exp(-(t[k] - onset) / 4) - np.exp(-(t[k] - onset) / 0.75))
+    x[(t >= 120) & (t < 120.6)] += 8.0
+    res = eda.process_eda(x, fs, method=method)
+    df = res["eda"]
+    assert df.loc[(df["time_s"] > 119) & (df["time_s"] < 121), "artifact"].all()   # the jump is flagged
+    near = ((df["time_s"] > 100) & (df["time_s"] < 140) & ~df["artifact"]).to_numpy()
+    assert near.any()
+    assert df["scl"].to_numpy()[near].min() > 4.0                 # tonic stays near 5 uS, never below 0
+    assert df["scr"].to_numpy()[near].max() < 1.0                 # phasic stays SCR-sized next to the artefact
+    segs = pd.DataFrame({"run_id": ["r"], "segment": ["task"], "start_s": [0.0], "end_s": [240.0]})
+    assert eda.check_split(df["scl"].to_numpy(), df["scr"].to_numpy(), df["time_s"].to_numpy(),
+                           df["artifact"].to_numpy(), segs).empty
+
+
+def test_check_split_reports_impossible_values():
+    t = np.arange(0, 100, 0.02)
+    scl, scr = np.full(len(t), 5.0), np.zeros(len(t))
+    scl[(t >= 20) & (t < 25)] = -2.0                              # tonic below 0
+    scr[(t >= 60) & (t < 62)] = C.PHASIC_MAX_US + 1               # phasic too large ...
+    bad = (t >= 61) & (t < 70)                                    # ... half of it inside an excluded region
+    segs = pd.DataFrame({"run_id": ["r"], "segment": ["task"], "start_s": [0.0], "end_s": [100.0]})
+    p = eda.check_split(scl, scr, t, bad, segs)
+    assert len(p) == 2
+    assert p["start_s"].tolist() == [20.0, 60.0] and p["end_s"].tolist() == [25.0, 61.0]
+
+
+def test_eda_exclude_span_decisions(tmp_path):
+    old = (C.DATA_DIR, C.DERIVED_DIR)
+    try:
+        C.set_paths(tmp_path, tmp_path / "derived")
+        pid = "ACHI_2026_999"
+        d = review.review_dir(pid)
+        d.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame({"run_id": ["run-2"], "segment": ["task"], "start_s": [100.0], "end_s": [400.0]}).to_csv(
+            io_utils.participant_dir(pid) / "segments.csv", index=False)
+        pd.DataFrame({"flag_id": [0, 1, 2, 3], "type": "eda_artifact", "time_s": [110.0, 150.0, 200.0, 300.0],
+                      "end_s": [115.0, 155.0, 205.0, 305.0], "run_id": "run-2", "segment": "task",
+                      "decision": ["not_artifact", "exclude_span", "exclude_span", "exclude_span"],
+                      "new_time_s": ["", "", "210", "290-320"], "notes": ""}).to_csv(d / "flags_eda.csv", index=False)
+        review.add_eda_exclude_span(pid, 350.0, 360.0, "missed jump")
+        ignore, exclude = review.eda_review_spans(pid)
+        assert ignore.values.tolist() == [[110.0, 115.0]]
+        # own region / end time / exact range / hand-added span
+        assert exclude.values.tolist() == [[150.0, 155.0], [200.0, 210.0], [290.0, 320.0], [350.0, 360.0]]
+        t = np.arange(0, 500, 1.0)
+        df = pd.DataFrame({"time_s": t, "artifact": (t >= 110) & (t <= 115)})
+        bad = measures.eda_bad_mask(df, ignore, exclude)
+        assert not bad[112] and bad[152] and bad[355] and not bad[340]
+    finally:
+        C.set_paths(*old)
+
+
 def test_scr_notch_does_not_split_a_response():
     # two 0.04 uS rises 2 s apart: each is below 0.05 uS, together they rise ~0.07 uS
     fs = 50
@@ -281,6 +341,11 @@ def test_manual_peak_removal(synth):
     e = pd.read_csv(d / "flags_eda.csv", keep_default_na=False)
     e["decision"] = "accept"
     e.to_csv(d / "flags_eda.csv", index=False)
+    # the EDA jump the slope rule misses must be excluded, or stage 3 stops (split check)
+    from achi_pipeline import simulated_review
+    eda_ans = simulated_review.expected_decisions(pid)[1]
+    for _, a in eda_ans[eda_ans["type"] == review.MANUAL_EDA_SPAN].iterrows():
+        review.add_eda_exclude_span(pid, *(float(v) for v in a["new_time_s"].split("-")))
     base = pipeline.compute(pid)["runs"]
     peaks = pd.read_csv(pipeline.participant_dir(pid) / "rpeaks_final.csv")
     target = peaks[(peaks.time_s > 100) & (peaks.time_s < 200)].iloc[5]["time_s"]

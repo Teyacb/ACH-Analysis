@@ -274,6 +274,36 @@ def _check_padding_decided() -> None:
         raise SystemExit(PADDING_NOT_DECIDED)
 
 
+def _resplit_eda(pid: str, eda: dict, qc: pd.DataFrame) -> None:
+    """Split tonic / phasic again with the reviewed artefact regions filled in, then stop the
+    run if the split still has impossible values in a used segment.
+
+    Stage 1 split with the automatic flags. After review, the artefact regions are the
+    flags the reviewer accepted plus the spans they excluded (not_artifact flags are real
+    signal and are not filled).
+    """
+    df = eda["eda"]
+    bad = measures.eda_bad_mask(df, eda["ignore"], eda["exclude"])
+    t = df["time_s"].to_numpy()
+    real_scr = np.zeros(len(t), bool)                  # reviewer said: genuine SCR
+    for _, s in eda["ignore"].iterrows():
+        real_scr[(t >= s["time_s"]) & (t <= s["end_s"])] = True
+    scl, scr = eda_mod.split_tonic_phasic(df["eda_clean"].to_numpy(), eda["fs"], bad)
+    df["scl"], df["scr"] = scl, scr
+    used = qc[qc["segment"].isin(review.EDA_SEGMENTS) & qc["eda_keep"].astype(bool)]
+    problems = eda_mod.check_split(scl, scr, t, bad, used, real_scr)
+    if len(problems):
+        problems.insert(0, "participant_id", pid)
+        problems.to_csv(participant_dir(pid) / "eda_split_problems.csv", index=False)
+        raise SystemExit(
+            f"{pid}: EDA tonic / phasic split has impossible values (tonic < 0 µS or phasic > "
+            f"{C.PHASIC_MAX_US:g} µS) outside excluded regions:\n{problems.to_string(index=False)}\n"
+            "Usually an artefact that was not flagged, or a very large real SCR. Look at these times; then "
+            "exclude the artefact (review.add_eda_exclude_span(pid, start_s, end_s) or an exclude_span "
+            "decision in flags_eda.csv), mark a real SCR's flag not_artifact, or exclude the segment in "
+            "segment_decisions.csv (with a reason). Saved to eda_split_problems.csv.")
+
+
 def compute(pid: str, files: dict | None = None, demographics: pd.DataFrame | None = None) -> dict | None:
     """Returns {"runs": run-table rows, "participant": one-row participant table}."""
     out = participant_dir(pid)
@@ -309,8 +339,8 @@ def compute(pid: str, files: dict | None = None, demographics: pd.DataFrame | No
         all_corr.to_csv(out / "ecg_all_corrections.csv", index=False)
         ecg_in = {"peaks": peaks, "bad_spans": bad_spans, "fs": ecg["fs"]}
     if eda is not None:
-        flags = pd.read_csv(review.review_dir(pid) / "flags_eda.csv", keep_default_na=False)
-        eda["ignore"] = flags[flags["decision"].astype(str) == "not_artifact"][["time_s", "end_s"]]
+        eda["ignore"], eda["exclude"] = review.eda_review_spans(pid)
+        _resplit_eda(pid, eda, qc)
 
     rows = measures.run_rows(pid, runs, segments, qc, ecg_in, eda)
     person = measures.participant_row(pid, rows)

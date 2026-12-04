@@ -30,7 +30,7 @@ import numpy as np
 import pandas as pd
 
 from . import config as C
-from .review import review_dir
+from .review import MANUAL_EDA_SPAN, add_eda_exclude_span, review_dir
 
 MATCH_S = 0.04      # a peak within 40 ms of a true R wave is "on" it
 SEARCH_S = 0.15     # tolerance used by apply_review to find the peak a flag refers to
@@ -127,7 +127,7 @@ def expected_decisions(pid) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
 
     eda_rows = []
     e_arts = arts[arts["signal"] == "eda"]
-    for _, f in eda.iterrows():
+    for _, f in eda[eda["type"] != MANUAL_EDA_SPAN].iterrows():
         a, b = float(f["time_s"]), float(f["end_s"])
         hit = e_arts[(e_arts["start_s"] <= b) & (e_arts["end_s"] >= a)]
         if len(hit) and (hit["type"] == "genuine_large_scr").all():
@@ -136,8 +136,21 @@ def expected_decisions(pid) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
             dec, note = "accept", f"artefact ({hit['type'].iloc[0].replace('_', ' ')})"
         else:
             dec, note = "accept", "unclear; treated as artefact (conservative)"
-        eda_rows.append({"flag_id": f["flag_id"], "time_s": a, "decision": dec, "notes": note})
-    eda_ans = pd.DataFrame(eda_rows)
+        eda_rows.append({"flag_id": f["flag_id"], "type": f["type"], "time_s": a, "decision": dec,
+                         "new_time_s": "", "notes": note})
+    # artefacts no flag covers (e.g. a jump below the slope limit): the reviewer sees them in
+    # the plots and adds an exclude_span by hand (padded like an automatic flag)
+    flags_auto = eda[eda["type"] != MANUAL_EDA_SPAN]
+    for _, art in e_arts[e_arts["type"] != "genuine_large_scr"].iterrows():
+        covered = ((flags_auto["time_s"].astype(float) <= art["end_s"]) &
+                   (flags_auto["end_s"].astype(float) >= art["start_s"])).any()
+        if not covered:
+            a = round(art["start_s"] - C.EDA_ARTIFACT_PAD_S, 2)
+            b = round(art["end_s"] + C.EDA_ARTIFACT_PAD_S, 2)
+            eda_rows.append({"flag_id": "", "type": MANUAL_EDA_SPAN, "time_s": a, "decision": "exclude_span",
+                             "new_time_s": f"{a}-{b}",
+                             "notes": f"unflagged artefact ({art['type'].replace('_', ' ')}); excluded by hand"})
+    eda_ans = pd.DataFrame(eda_rows, columns=["flag_id", "type", "time_s", "decision", "new_time_s", "notes"])
 
     seg = pd.read_csv(d / "segment_decisions.csv", keep_default_na=False)
     seg_rows = []
@@ -178,7 +191,8 @@ def apply(pid, error_rate: float = 0.05, seed: int = 0) -> pd.DataFrame:
     ecg.to_csv(d / "flags_ecg.csv", index=False)
 
     eda = pd.read_csv(d / "flags_eda.csv", keep_default_na=False)
-    for i, a in eda_ans.iterrows():
+    eda = eda[eda["type"] != MANUAL_EDA_SPAN]           # hand-added spans are re-added below
+    for i, a in eda_ans[eda_ans["type"] != MANUAL_EDA_SPAN].iterrows():
         dec, note, mistake = a["decision"], a["notes"], False
         if dec != "accept" and rng.random() < error_rate:
             dec, note, mistake = "accept", "looks like an artefact", True
@@ -187,6 +201,14 @@ def apply(pid, error_rate: float = 0.05, seed: int = 0) -> pd.DataFrame:
                     "time_s": a["time_s"], "correct_decision": a["decision"], "decision": dec,
                     "simulated_mistake": mistake, "notes": note})
     eda.to_csv(d / "flags_eda.csv", index=False)
+    # Unflagged artefacts are large, obvious jumps, so the simulated reviewer never overlooks
+    # them (an overlooked one would stop stage 3 through the split check).
+    for _, a in eda_ans[eda_ans["type"] == MANUAL_EDA_SPAN].iterrows():
+        start, end = (float(v) for v in a["new_time_s"].split("-"))
+        add_eda_exclude_span(pid, start, end, a["notes"])
+        log.append({"participant_id": pid, "signal": "eda", "flag_id": "", "type": MANUAL_EDA_SPAN,
+                    "time_s": start, "correct_decision": "exclude_span", "decision": "exclude_span",
+                    "simulated_mistake": False, "notes": a["notes"]})
 
     seg = pd.read_csv(d / "segment_decisions.csv", keep_default_na=False)
     seg = seg.drop(columns=["ecg_decision", "eda_decision", "reason"]).merge(

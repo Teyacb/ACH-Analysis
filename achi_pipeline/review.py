@@ -13,7 +13,12 @@ decisions into final peaks and segment exclusions.
 ECG decisions:  accept | add_peak | remove_peak | move_peak | exclude_span
                 (new_time_s: the new peak time for add/move; for exclude_span either the
                  end time, or "start-end" to exclude an exact range, e.g. "512.4-518.0")
-EDA decisions:  accept (= is an artifact, removed) | not_artifact
+EDA decisions:  accept (= is an artifact, removed) | not_artifact | exclude_span
+                (exclude_span: new_time_s = "start-end" for an exact range, or the end time,
+                 or blank for the flag's own region. A missed artefact in a segment without
+                 any EDA flag is added with add_eda_exclude_span(pid, start_s, end_s).)
+                Excluded spans are filled in before the stage-3 tonic / phasic split and
+                left out of every EDA measure, like accepted flags.
 Segment decisions: keep | exclude, with a reason. ECG segments where artefacts or
 corrected beats cover > ECG_EXCLUDE_PCT (20%) of the duration are always excluded.
 """
@@ -29,7 +34,8 @@ from .ecg import diff_peaks
 from .io_utils import participant_dir
 
 ECG_DECISIONS = ["", "accept", "add_peak", "remove_peak", "move_peak", "exclude_span"]
-EDA_DECISIONS = ["", "accept", "not_artifact"]
+EDA_DECISIONS = ["", "accept", "not_artifact", "exclude_span"]
+MANUAL_EDA_SPAN = "manual_span"      # flag type of a reviewer-added EDA exclude_span row
 EDA_SEGMENTS = ("baseline", "task")     # SCL and SCR frequency are not calculated post-task
 
 
@@ -74,10 +80,17 @@ def build_flag_tables(pid, ecg_res, eda_res, segments) -> None:
         eda_flags = eda_res["artifact_spans"].rename(columns={"start_s": "time_s"}).assign(type="eda_artifact")
         eda_flags = _keep_in_segments(eda_flags[["type", "time_s", "end_s"]],
                                       segments[segments["segment"].isin(EDA_SEGMENTS)])
-        for col in ["decision", "notes"]:
+        for col in ["decision", "new_time_s", "notes"]:
             eda_flags[col] = ""
+        # keep spans the reviewer added by hand when stage 1 is run again
+        path = d / "flags_eda.csv"
+        if path.exists():
+            old = pd.read_csv(path, keep_default_na=False)
+            manual = old[old["type"] == MANUAL_EDA_SPAN].drop(columns="flag_id", errors="ignore")
+            if len(manual):
+                eda_flags = pd.concat([eda_flags, manual.reindex(columns=eda_flags.columns)], ignore_index=True)
         eda_flags.insert(0, "flag_id", np.arange(len(eda_flags)))
-        _write_preserving(eda_flags, d / "flags_eda.csv")
+        _write_preserving(eda_flags, path)
 
     seg = segments[["run_id", "segment", "start_s", "end_s"]].copy()
     ecg = None if ecg_res is None else {"peaks": ecg_res["peaks_auto"], "corrections": ecg_res["auto_corrections"],
@@ -159,13 +172,13 @@ def corrected_beat_spans(peaks, corrections, fs) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=["start_s", "end_s"])
 
 
-def segment_qc(seg, ecg=None, eda_res=None, eda_ignore=None) -> pd.DataFrame:
+def segment_qc(seg, ecg=None, eda_res=None, eda_ignore=None, eda_exclude=None) -> pd.DataFrame:
     """% of each segment that is unusable.
 
     ecg: {"peaks", "corrections", "bad_spans", "fs"} or None. pct_ecg_bad = % of the
     duration covered by corrected-beat intervals, signal loss and excluded spans.
     eda_res: stage-1 EDA result or None. pct_eda_removed = % of samples flagged
-    (baseline and task only).
+    (baseline and task only), after the reviewer's not_artifact / exclude_span decisions.
     """
     rows = []
     if ecg is not None:
@@ -180,6 +193,9 @@ def segment_qc(seg, ecg=None, eda_res=None, eda_ignore=None) -> pd.DataFrame:
         if eda_ignore is not None:
             for _, s in eda_ignore.iterrows():
                 eda_bad[(eda_t >= s["time_s"]) & (eda_t <= s["end_s"])] = False
+        if eda_exclude is not None:
+            for _, s in eda_exclude.iterrows():
+                eda_bad[(eda_t >= s["start_s"]) & (eda_t <= s["end_s"])] = True
     for _, s in seg.iterrows():
         a, b = s["start_s"], s["end_s"]
         dur = max(b - a, 1e-9)
@@ -279,11 +295,10 @@ def apply_review(pid, ecg, eda_res, segments):
         all_corr = pd.concat([ecg["auto_corrections"], manual], ignore_index=True)
         ecg_qc = {"peaks": peaks, "corrections": all_corr, "bad_spans": bad_spans, "fs": fs}
 
-    eda_ignore = None
+    eda_ignore = eda_exclude = None
     if eda_res is not None:
-        eda_flags = pd.read_csv(d / "flags_eda.csv", keep_default_na=False)
-        eda_ignore = eda_flags[eda_flags["decision"].astype(str) == "not_artifact"][["time_s", "end_s"]]
-    qc = segment_qc(segments[["run_id", "segment", "start_s", "end_s"]], ecg_qc, eda_res, eda_ignore)
+        eda_ignore, eda_exclude = eda_review_spans(pid)
+    qc = segment_qc(segments[["run_id", "segment", "start_s", "end_s"]], ecg_qc, eda_res, eda_ignore, eda_exclude)
 
     # merge reviewer segment decisions; automatic rules always apply
     sd_path = d / "segment_decisions.csv"
@@ -306,6 +321,46 @@ def apply_review(pid, ecg, eda_res, segments):
                      np.where(rev == "exclude", reason.where(reason != "", "reviewer"), "")))
     qc.to_csv(participant_dir(pid) / "segment_qc_final.csv", index=False)
     return peaks, bad_spans, all_corr, qc
+
+
+def eda_review_spans(pid) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """(not_artifact flags as time_s / end_s, exclude_span ranges as start_s / end_s) from flags_eda.csv."""
+    flags = pd.read_csv(review_dir(pid) / "flags_eda.csv", keep_default_na=False)
+    if "new_time_s" not in flags:                   # sheet written before exclude_span existed
+        flags["new_time_s"] = ""
+    dec = flags["decision"].astype(str).str.strip()
+    unknown = sorted(set(dec) - set(EDA_DECISIONS))
+    if unknown:
+        raise ValueError(f"{pid}: unknown EDA decision(s) {unknown} in flags_eda.csv")
+    ignore = flags[dec == "not_artifact"][["time_s", "end_s"]]
+    spans = []
+    for _, f in flags[dec == "exclude_span"].iterrows():
+        t = float(f["time_s"])
+        raw_new = str(f["new_time_s"]).strip()
+        if "-" in raw_new[1:]:                                       # "start-end"
+            a_s, b_s = raw_new.split("-", 1) if not raw_new.startswith("-") else raw_new[1:].split("-", 1)
+            a, b = float(a_s), float(b_s)
+        elif raw_new not in ("", "nan"):                              # end time
+            a, b = t, float(raw_new)
+        else:                                                         # the flag's own region
+            a, b = t, (float(f["end_s"]) if str(f["end_s"]) not in ("", "nan") else t + 1)
+        spans.append({"start_s": min(a, b), "end_s": max(a, b)})
+    return ignore, pd.DataFrame(spans, columns=["start_s", "end_s"])
+
+
+def add_eda_exclude_span(pid, start_s: float, end_s: float, notes: str = "") -> None:
+    """Add an EDA region to exclude that has no flag (e.g. a jump the slope rule missed)."""
+    path = review_dir(pid) / "flags_eda.csv"
+    flags = pd.read_csv(path, keep_default_na=False)
+    if "new_time_s" not in flags:
+        flags["new_time_s"] = ""
+    segs = pd.read_csv(participant_dir(pid) / "segments.csv", dtype={"run_id": str})
+    hit = segs[(segs["start_s"] <= end_s) & (segs["end_s"] >= start_s) & segs["segment"].isin(EDA_SEGMENTS)]
+    row = {"flag_id": len(flags), "type": MANUAL_EDA_SPAN, "time_s": float(start_s), "end_s": float(end_s),
+           "run_id": ";".join(hit["run_id"].astype(str)), "segment": ";".join(hit["segment"]),
+           "decision": "exclude_span", "new_time_s": f"{start_s}-{end_s}", "notes": notes}
+    flags = pd.concat([flags, pd.DataFrame([row])], ignore_index=True)
+    flags.to_csv(path, index=False)
 
 
 def _inside(t, spans):
@@ -411,8 +466,7 @@ class ReviewApp:
         def refresh(_=None):
             r = tab.iloc[slider.value]
             dec.value = r["decision"] if r["decision"] in opts else ""
-            if kind == "ecg":
-                new_t.value = str(r["new_time_s"])
+            new_t.value = str(r.get("new_time_s", ""))
             notes.value = str(r["notes"])
             with out:
                 clear_output(wait=True)
@@ -426,8 +480,7 @@ class ReviewApp:
                     print("Choose a decision first.")
                     return
                 tab.loc[i, "decision"] = dec.value
-                if kind == "ecg":
-                    tab.loc[i, "new_time_s"] = new_t.value
+                tab.loc[i, "new_time_s"] = new_t.value
                 tab.loc[i, "notes"] = notes.value
                 tab.to_csv(self.rdir / f"flags_{kind}.csv", index=False)
                 done = (tab["decision"].astype(str) != "").sum()
@@ -439,9 +492,14 @@ class ReviewApp:
         save.on_click(do_save)
         prev.on_click(lambda _: setattr(slider, "value", max(0, slider.value - 1)))
         nxt.on_click(lambda _: setattr(slider, "value", min(slider.max, slider.value + 1)))
-        items = [slider, out, dec] + ([new_t] if kind == "ecg" else []) + [notes, w.HBox([prev, save, nxt]), status]
+        items = [slider, out, dec, new_t, notes, w.HBox([prev, save, nxt]), status]
         display(w.VBox(items))
         refresh()
+
+    def add_eda_exclude_span(self, start_s, end_s, notes=""):
+        """Exclude an EDA region that has no flag (e.g. a jump the slope rule missed)."""
+        add_eda_exclude_span(self.pid, start_s, end_s, notes)
+        self.tables["eda"] = pd.read_csv(self.rdir / "flags_eda.csv", keep_default_na=False)
 
     def accept_all_remaining(self, kind):
         """Mark every un-reviewed flag as 'accept' (use only after scanning them)."""
