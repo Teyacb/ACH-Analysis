@@ -135,7 +135,9 @@ def run_rows(pid, runs, segments, qc, ecg=None, eda=None) -> pd.DataFrame:
     """
     if eda is not None:
         bad = eda_bad_mask(eda["eda"], eda["ignore"])
-        scrs = find_scrs(eda["eda"]["eda_clean"].to_numpy(), eda["fs"])
+        # SCRs are counted on the phasic part ("scr" column), not the cleaned signal, so the
+        # slow SCL drift underneath cannot add to or hide a response
+        scrs = find_scrs(eda["eda"]["scr"].to_numpy(), eda["fs"])
     segments = segments.assign(run_id=segments["run_id"].astype(str))
     qc = qc.assign(run_id=qc["run_id"].astype(str))
     base_seg = segments[segments["segment"] == "baseline"].head(1)

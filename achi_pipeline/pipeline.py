@@ -256,6 +256,24 @@ def _load_nu_overrides() -> dict:
     return {}
 
 
+PADDING_NOT_DECIDED = """Padding not decided yet. Run compare_padding.py with 5 s and 2 s on 2–3 participants, then:
+ 1. Check % of each segment removed in the CSV.
+ 2. Look at the stress MIST plots (stress_mist_<run>.png): does the signal settle within 2 s?
+If 5 s removes little, keep 5. If 5 s removes a lot AND the signal settles within 2 s, use 2.
+Then set EDA_ARTIFACT_PAD_S and PADDING_DECIDED = True in config.py."""
+
+
+def _check_padding_decided() -> None:
+    """Stop the whole run (not just this participant) on real data until the padding is decided.
+
+    SystemExit is used because the participant loop catches ordinary errors and carries on.
+    Synthetic data is recognised by its _ground_truth/ folder and is never stopped.
+    """
+    is_synthetic = (C.DATA_DIR / "_ground_truth").exists()
+    if not C.PADDING_DECIDED and not is_synthetic:
+        raise SystemExit(PADDING_NOT_DECIDED)
+
+
 def compute(pid: str, files: dict | None = None, demographics: pd.DataFrame | None = None) -> dict | None:
     """Returns {"runs": run-table rows, "participant": one-row participant table}."""
     out = participant_dir(pid)
@@ -279,6 +297,7 @@ def compute(pid: str, files: dict | None = None, demographics: pd.DataFrame | No
                "auto_corrections": pd.read_csv(out / "ecg_auto_corrections.csv"),
                "flatline": pd.read_csv(out / "ecg_flatline_spans.csv")}
     if signals["eda"]:
+        _check_padding_decided()     # stop here, before any EDA measure is computed
         e = np.load(out / "eda_arrays.npz")
         eda = {"eda": pd.DataFrame({k: e[k] for k in ("time_s", "eda_raw", "eda_clean", "scl", "scr", "artifact")}),
                "fs": float(e["fs"])}
