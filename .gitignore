@@ -1,5 +1,6 @@
 # Personal Python environment (recreate with: pip install -r requirements.txt)
 .venv/
+.venv-py314/
 __pycache__/
 *.pyc
 .pytest_cache/

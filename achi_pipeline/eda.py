@@ -40,7 +40,7 @@ def process_eda(eda_raw: np.ndarray, fs: float, pad_s: float | None = None, meth
 
     # tonic / phasic split (on the clean signal; artifacts masked later when averaging)
     try:
-        scl, scr = _decompose(clean, fs_d, method)
+        scl, scr = _decompose(clean, fs_d, method, flagged)
     except ImportError:
         raise  # e.g. cvxopt not installed: stop rather than silently report zero SCRs
     except Exception as err:  # keep going; SCL falls back to the clean signal
@@ -68,8 +68,11 @@ def pad_flags(flagged: np.ndarray, pad_s: float, fs: float) -> np.ndarray:
     return flagged
 
 
-def _decompose(clean: np.ndarray, fs: float, method: str) -> tuple[np.ndarray, np.ndarray]:
-    """Split the clean EDA into tonic (SCL) and phasic parts, both at the input rate fs."""
+def _decompose(clean: np.ndarray, fs: float, method: str, flagged: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Split the clean EDA into tonic (SCL) and phasic parts, both at the input rate fs.
+
+    flagged: artefact samples (after padding); only used for the cvxEDA z-score.
+    """
     if method.lower() != "cvxeda":
         # e.g. "highpass": fast enough to run at the full 50 Hz
         comp = nk.eda_phasic(clean, sampling_rate=fs, method=method)
@@ -80,10 +83,14 @@ def _decompose(clean: np.ndarray, fs: float, method: str) -> tuple[np.ndarray, n
     t = np.arange(len(clean)) / fs
     t_k = t[::k]
     x = clean[::k]
+    ok = ~np.asarray(flagged, dtype=bool)[::k]       # samples outside artefact regions
     # z-score first, as in Greco et al.'s (2016) example: cvxEDA's penalty settings (how
     # few responses, how smooth the SCL) were chosen for a signal with mean 0 and SD 1,
     # so in raw µS they would act differently for people with high or low skin conductance.
-    mean, sd = float(np.mean(x)), float(np.std(x))
+    # Mean and SD come from the non-flagged samples only, so one large artefact cannot
+    # inflate the SD; the z-score itself is still applied to the whole signal.
+    ref = x[ok] if ok.any() else x
+    mean, sd = float(np.mean(ref)), float(np.std(ref))
     comp = nk.eda_phasic((x - mean) / sd, sampling_rate=fs / k, method="cvxeda")
     # back to µS, so the 0.05 µS SCR threshold and the SCL values stay in µS: the phasic
     # part only needs rescaling (it starts at 0); the tonic part also gets the mean back

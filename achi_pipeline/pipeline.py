@@ -258,7 +258,7 @@ def _load_nu_overrides() -> dict:
 
 PADDING_NOT_DECIDED = """Padding not decided yet. Run compare_padding.py with 5 s and 2 s on 2–3 participants, then:
  1. Check % of each segment removed in the CSV.
- 2. Look at the stress MIST plots (stress_mist_<run>.png): does the signal settle within 2 s?
+ 2. Look at the artefact close-up plots (artefact_closeups.png): does the signal settle within 2 s?
 If 5 s removes little, keep 5. If 5 s removes a lot AND the signal settles within 2 s, use 2.
 Then set EDA_ARTIFACT_PAD_S and PADDING_DECIDED = True in config.py."""
 
