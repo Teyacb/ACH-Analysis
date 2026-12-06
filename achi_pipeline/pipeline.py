@@ -256,6 +256,91 @@ def _load_nu_overrides() -> dict:
     return {}
 
 
+PADDING_NOT_DECIDED = """Padding not decided yet. Run compare_padding.py with 5 s and 2 s on 2–3 participants, then:
+ 1. Check % of each segment removed in the CSV.
+ 2. Look at the artefact close-up plots (artefact_closeups.png): does the signal settle within 2 s?
+If 5 s removes little, keep 5. If 5 s removes a lot AND the signal settles within 2 s, use 2.
+Then set EDA_ARTIFACT_PAD_S and PADDING_DECIDED = True in config.py."""
+
+
+def _check_padding_decided() -> None:
+    """Stop the whole run (not just this participant) on real data until the padding is decided.
+
+    SystemExit is used because the participant loop catches ordinary errors and carries on.
+    Synthetic data is recognised by its _ground_truth/ folder and is never stopped.
+    """
+    is_synthetic = (C.DATA_DIR / "_ground_truth").exists()
+    if not C.PADDING_DECIDED and not is_synthetic:
+        raise SystemExit(PADDING_NOT_DECIDED)
+
+
+def _resplit_eda(pid: str, eda: dict, qc: pd.DataFrame) -> None:
+    """Split tonic / phasic again with the reviewed artefact regions filled in, then stop the
+    run if the split still has impossible values in a used segment.
+
+    Stage 1 split with the automatic flags. After review, the artefact regions are the
+    flags the reviewer accepted plus the spans they excluded (not_artifact flags are real
+    signal and are not filled).
+    """
+    df = eda["eda"]
+    bad = measures.eda_bad_mask(df, eda["ignore"], eda["exclude"])
+    t = df["time_s"].to_numpy()
+    real_scr = np.zeros(len(t), bool)                  # reviewer said: genuine SCR
+    for _, s in eda["ignore"].iterrows():
+        real_scr[(t >= s["time_s"]) & (t <= s["end_s"])] = True
+    scl, scr = eda_mod.split_tonic_phasic(df["eda_clean"].to_numpy(), eda["fs"], bad)
+    df["scl"], df["scr"] = scl, scr
+    used = qc[qc["segment"].isin(review.EDA_SEGMENTS) & qc["eda_keep"].astype(bool)]
+    problems = eda_mod.check_split(scl, scr, t, bad, used, real_scr)
+    if len(problems):
+        problems.insert(0, "participant_id", pid)
+        problems.to_csv(participant_dir(pid) / "eda_split_problems.csv", index=False)
+        raise SystemExit(
+            f"{pid}: EDA tonic / phasic split has impossible values (tonic < 0 µS or phasic > "
+            f"{C.PHASIC_MAX_US:g} µS) outside excluded regions:\n{problems.to_string(index=False)}\n"
+            "Usually an artefact that was not flagged, or a very large real SCR. Look at these times; then "
+            "exclude the artefact (review.add_eda_exclude_span(pid, start_s, end_s) or an exclude_span "
+            "decision in flags_eda.csv), mark a real SCR's flag not_artifact, or exclude the segment in "
+            "segment_decisions.csv (with a reason). Saved to eda_split_problems.csv.")
+
+
+EDA_METHODS = ("cvxeda", "highpass")
+SENSITIVITY_COLUMNS = ["participant_id", "run_id", "run_type", "segment"] + [
+    f"{m}_{meth}" for m in ("scl", "scr_freq", "phasic_area") for meth in (*EDA_METHODS, "diff")]
+
+
+def _eda_method_sensitivity(pid, runs, segments, qc, eda, rows) -> pd.DataFrame:
+    """Mean SCL, SCR frequency and phasic area per segment from cvxEDA and from the 0.05 Hz
+    high-pass split, side by side (diff = cvxeda - highpass), to report how much the split
+    method changes the results.
+
+    rows: the run rows already computed with EDA_DECOMPOSITION. The other method gets the
+    same reviewed artefact regions filled in; the split check is not repeated for it.
+    The single session baseline is given once (run_id = baseline's run).
+    """
+    main = C.EDA_DECOMPOSITION.lower()
+    by = {main: rows}
+    df = eda["eda"]
+    bad = measures.eda_bad_mask(df, eda["ignore"], eda["exclude"])
+    for meth in EDA_METHODS:
+        if meth not in by:
+            scl, scr = eda_mod.split_tonic_phasic(df["eda_clean"].to_numpy(), eda["fs"], bad, meth)
+            by[meth] = measures.run_rows(pid, runs, segments, qc, None, {**eda, "eda": df.assign(scl=scl, scr=scr)})
+    out = []
+    for i in range(len(rows)):
+        for seg in measures.EDA_SEGMENTS:
+            if (seg == "baseline" and i > 0) or pd.isna(rows[f"duration_s_{seg}"].iloc[i]):
+                continue        # baseline once; runs without this segment (e.g. no MIST) left out
+            r = {"participant_id": pid, "run_id": rows["run_id"].iloc[i],
+                 "run_type": rows["run_type"].iloc[i] if seg != "baseline" else "baseline", "segment": seg}
+            for m in ("scl", "scr_freq", "phasic_area"):
+                for meth in EDA_METHODS:
+                    r[f"{m}_{meth}"] = by[meth][f"{m}_{seg}"].iloc[i]
+                r[f"{m}_diff"] = r[f"{m}_cvxeda"] - r[f"{m}_highpass"]
+            out.append(r)
+    return pd.DataFrame(out, columns=SENSITIVITY_COLUMNS)
+
+
 def compute(pid: str, files: dict | None = None, demographics: pd.DataFrame | None = None) -> dict | None:
     """Returns {"runs": run-table rows, "participant": one-row participant table}."""
     out = participant_dir(pid)
@@ -279,6 +364,7 @@ def compute(pid: str, files: dict | None = None, demographics: pd.DataFrame | No
                "auto_corrections": pd.read_csv(out / "ecg_auto_corrections.csv"),
                "flatline": pd.read_csv(out / "ecg_flatline_spans.csv")}
     if signals["eda"]:
+        _check_padding_decided()     # stop here, before any EDA measure is computed
         e = np.load(out / "eda_arrays.npz")
         eda = {"eda": pd.DataFrame({k: e[k] for k in ("time_s", "eda_raw", "eda_clean", "scl", "scr", "artifact")}),
                "fs": float(e["fs"])}
@@ -290,11 +376,14 @@ def compute(pid: str, files: dict | None = None, demographics: pd.DataFrame | No
         all_corr.to_csv(out / "ecg_all_corrections.csv", index=False)
         ecg_in = {"peaks": peaks, "bad_spans": bad_spans, "fs": ecg["fs"]}
     if eda is not None:
-        flags = pd.read_csv(review.review_dir(pid) / "flags_eda.csv", keep_default_na=False)
-        eda["ignore"] = flags[flags["decision"].astype(str) == "not_artifact"][["time_s", "end_s"]]
+        eda["ignore"], eda["exclude"] = review.eda_review_spans(pid)
+        _resplit_eda(pid, eda, qc)
 
     rows = measures.run_rows(pid, runs, segments, qc, ecg_in, eda)
     person = measures.participant_row(pid, rows)
+    if eda is not None:
+        _eda_method_sensitivity(pid, runs, segments, qc, eda, rows).to_csv(
+            out / "eda_method_sensitivity.csv", index=False)
 
     # behaviour (from the session JSON): FP rates per run and per participant, one nu per participant
     try:
@@ -410,6 +499,8 @@ def analyse() -> dict:
     desc.to_csv(res_dir / "descriptive_summary.csv", index=False)
     desc_scr.to_csv(res_dir / "descriptive_scr_by_run_type.csv", index=False)
     supp.to_csv(res_dir / "supplementary_demographics.csv", index=False)
+    _collect("eda_method_sensitivity.csv", SENSITIVITY_COLUMNS).to_csv(
+        res_dir / "eda_method_sensitivity.csv", index=False)
     print(f"Saved results to {res_dir}")
     return {"table": table, "runs": runs, "statistics": results, "descriptives": desc,
             "descriptives_scr": desc_scr, "supplementary": supp, "ecg_log": ecg_log}

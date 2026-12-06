@@ -76,13 +76,18 @@ def recovery_time(rr_base, base_ab, rr_post, post_ab) -> tuple[float, bool, floa
     return np.nan, False, float(thr)
 
 
-def eda_bad_mask(eda: pd.DataFrame, ignore_spans: pd.DataFrame | None = None) -> np.ndarray:
-    """Artefact samples, minus spans the reviewer marked not_artifact."""
+def eda_bad_mask(eda: pd.DataFrame, ignore_spans: pd.DataFrame | None = None,
+                 exclude_spans: pd.DataFrame | None = None) -> np.ndarray:
+    """Artefact samples, minus spans the reviewer marked not_artifact, plus spans the
+    reviewer excluded (exclude_span)."""
     t = eda["time_s"].to_numpy()
     bad = eda["artifact"].to_numpy().astype(bool).copy()
     if ignore_spans is not None:
         for _, s in ignore_spans.iterrows():
             bad[(t >= s["time_s"]) & (t <= s["end_s"])] = False
+    if exclude_spans is not None:
+        for _, s in exclude_spans.iterrows():
+            bad[(t >= s["start_s"]) & (t <= s["end_s"])] = True
     return bad
 
 
@@ -134,8 +139,10 @@ def run_rows(pid, runs, segments, qc, ecg=None, eda=None) -> pd.DataFrame:
     ecg: {"peaks", "bad_spans", "fs"} or None.  eda: {"eda", "fs", "ignore"} or None.
     """
     if eda is not None:
-        bad = eda_bad_mask(eda["eda"], eda["ignore"])
-        scrs = find_scrs(eda["eda"]["eda_clean"].to_numpy(), eda["fs"])
+        bad = eda_bad_mask(eda["eda"], eda["ignore"], eda.get("exclude"))
+        # SCRs are counted on the phasic part ("scr" column), not the cleaned signal, so the
+        # slow SCL drift underneath cannot add to or hide a response
+        scrs = find_scrs(eda["eda"]["scr"].to_numpy(), eda["fs"])
     segments = segments.assign(run_id=segments["run_id"].astype(str))
     qc = qc.assign(run_id=qc["run_id"].astype(str))
     base_seg = segments[segments["segment"] == "baseline"].head(1)

@@ -1,5 +1,9 @@
 # Personal Python environment (recreate with: pip install -r requirements.txt)
+# .venv is a link to .venv.nosync: iCloud does not sync folders ending in .nosync
+.venv
 .venv/
+.venv.nosync/
+.venv-py314/
 __pycache__/
 *.pyc
 .pytest_cache/

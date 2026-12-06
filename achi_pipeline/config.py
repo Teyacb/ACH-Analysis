@@ -122,10 +122,24 @@ EDA_TARGET_FS = 50             # downsample after low-pass (1 Hz content), saves
 EDA_MIN_US = 0.05             # below = lost contact
 EDA_MAX_US = None             # optional upper bound (Kleckner et al. use 60); None = not checked
 EDA_MAX_SLOPE_US_PER_S = 10.0
-EDA_ARTIFACT_PAD_S = 5.0
-EDA_DECOMPOSITION = "highpass"  # nk.eda_phasic method ("highpass", "cvxeda", "smoothmedian")
+EDA_ARTIFACT_PAD_S = 5.0        # seconds added before and after each flagged point (Kleckner et al., 2018)
+# False = stage 3 stops on real data before any EDA measure is computed, until the 5 s vs
+# 2 s padding comparison (checks/eda_padding/compare_padding.py) has been looked at.
+# Synthetic data (a data folder with _ground_truth/) is never stopped.
+PADDING_DECIDED = False
+# Tonic / phasic split (nk.eda_phasic method). "cvxeda" = model-based (Greco et al., 2016);
+# "highpass" = 0.05 Hz high-pass, kept as the sensitivity check.
+EDA_DECOMPOSITION = "cvxeda"
+# cvxEDA is slow at 50 Hz on a full recording, so the 1 Hz low-passed signal is downsampled
+# to this rate first (>= 10 Hz keeps rise times and onsets precise to 0.1 s), then the tonic
+# and phasic parts are put back on the 50 Hz time axis. Not used by "highpass".
+EDA_CVXEDA_FS = 10
+# Stop check after the stage-3 split: tonic below 0 µS, or phasic above this, anywhere in a
+# used baseline / MIST segment outside excluded samples stops the run (the split went wrong).
+PHASIC_MAX_US = 5.0
 SCR_MIN_AMPLITUDE_US = 0.05     # an SCR counts if it rises at least this much from its onset
-SCR_MAX_RISE_S = 5.0            # onset = lowest point in the 5 s before the peak (or since the previous peak)
+SCR_MAX_RISE_S = 5.0            # onset = lowest point in the 5 s before the peak (or since the previous SCR peak)
+                                # SCRs are found on the phasic part from EDA_DECOMPOSITION
 
 # --------------------------------------------------------------------------
 # Review / exclusion (outline 4)

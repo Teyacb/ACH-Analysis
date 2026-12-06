@@ -22,7 +22,7 @@ import shutil
 import numpy as np
 import pandas as pd
 
-from achi_pipeline import config, pipeline, simulated_review
+from achi_pipeline import config, pipeline, review, simulated_review
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--review", choices=["simulated", "manual"], default="simulated")
@@ -65,6 +65,15 @@ if args.review == "manual":
     raise SystemExit
 
 # ---------------------------------------------------------------- before review (for comparison only)
+# The split check stops stage 3 on an artefact no flag covers, so first add the reviewer's
+# hand-drawn exclude_spans (as in test_full_analysis, where simulated_review.apply runs
+# before compute). They only touch EDA; the ECG is still automatic correction only.
+# simulated_review.apply replaces them in stage 2.
+for pid in pids:
+    _, eda_ans, _ = simulated_review.expected_decisions(pid)
+    for _, a in eda_ans[eda_ans["type"] == review.MANUAL_EDA_SPAN].iterrows():
+        start, end = (float(v) for v in a["new_time_s"].split("-"))
+        review.add_eda_exclude_span(pid, start, end, a["notes"])
 config.ALLOW_UNREVIEWED = True
 pipeline.run_all_compute()
 before = pipeline.analyse()["runs"]
