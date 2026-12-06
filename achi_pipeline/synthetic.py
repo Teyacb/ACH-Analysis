@@ -416,9 +416,10 @@ def make_participant(pid, out_dir, group, nu, run_types, rng, inject_flatline=Fa
     if rng.random() < 0.6:
         t_scr = random_time(20)
         k = tt >= t_scr
-        eda[k] += 7 * (np.exp(-(tt[k] - t_scr) / 6) - np.exp(-(tt[k] - t_scr) / 0.12))
+        # realistic shape: ~1.5 s onset to peak (rise time constant 0.6 s), slow recovery
+        eda[k] += 9 * (np.exp(-(tt[k] - t_scr) / 6) - np.exp(-(tt[k] - t_scr) / 0.6))
         artifacts.append({"signal": "eda", "type": "genuine_large_scr", "start_s": t_scr, "end_s": t_scr + 3})
-        true_scrs.append({"onset_s": t_scr, "peak_s": t_scr + 0.48, "amplitude_us": 6.3})
+        true_scrs.append({"onset_s": t_scr, "peak_s": t_scr + 1.535, "amplitude_us": 6.27})
 
     # behaviour: three Trial-TT blocks of 45 trials per run
     run_valence = {"run-1": "neutral"}
