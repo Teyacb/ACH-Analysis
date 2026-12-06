@@ -12,7 +12,7 @@ Python code for the ACHI stress-physiology analysis described in `script_outline
 
 You only do this once. Type the commands in a **terminal**: *Terminal* on Mac, *Anaconda Prompt* or *PowerShell* on Windows.
 
-1. **Install Python 3.13** from https://www.python.org/downloads/. On Windows, tick *"Add Python to PATH"* during installation.
+1. **Install Python 3.12** from https://www.python.org/downloads/. On Windows, tick *"Add Python to PATH"* during installation.
 2. **Go into this folder** in the terminal. Type `cd ` (with a space), drag the `ACHI_analysis` folder into the terminal window, and press Enter.
 3. **Create a private Python environment and install the packages** (takes a few minutes):
    ```bash
@@ -20,7 +20,7 @@ You only do this once. Type the commands in a **terminal**: *Terminal* on Mac, *
    source .venv/bin/activate          # Windows: .venv\Scripts\activate
    pip install -r requirements.txt
    ```
-4. **Check it works:** `python -m pytest tests -q` should end with `21 passed`.
+4. **Check it works:** `python -m pytest tests -q` should end with `29 passed`.
 
 **Every time you come back:** open a terminal, `cd` into this folder, and run `source .venv/bin/activate` (Windows: `.venv\Scripts\activate`). Then you can type `python ...` commands, or `python -m jupyter lab` to open the notebooks. (If you move this folder, the plain `jupyter` command inside `.venv` stops working; `python -m jupyter lab` still works, or recreate `.venv`.)
 
@@ -29,7 +29,7 @@ You only do this once. Type the commands in a **terminal**: *Terminal* on Mac, *
 ```bash
 python make_synthetic_data.py     # 1. make 10 fake participants (already done once)
 python run_synthetic_demo.py      # 2. run the whole pipeline on them, with a simulated reviewer (~15 s)
-python -m pytest tests -q         # 3. run the 21 automated checks
+python -m pytest tests -q         # 3. run the 29 automated checks
 ```
 
 Then open **`phsyiological_data_analysis.ipynb`** in Jupyter Lab. With `USE_SYNTHETIC = True` (the default) it runs on the fake data, so you can try every step, including the interactive review, safely.
