@@ -126,7 +126,7 @@ The folder also has `participants.csv`, plus the answers, which the pipeline nev
 | 70-s ECG dropout (flat line) | 901, run-2 post-task | `accept` (already excluded); segment just over 20% → excluded |
 | EDA jump (3–9 µS, 0.5–2 s) | 1 per participant | `accept` if flagged |
 | EDA lost contact (8 s at 0.02 µS) | 903 | `accept` |
-| Genuine large, fast SCR | ~60% of participants | `not_artifact` (physiological; keep it in SCL) |
+| Genuine large SCR (~4 µS, ~1.5 s rise) | ~60% of participants | nothing: too slow to be flagged; it stays in the signal |
 
 ## Simulating the review
 

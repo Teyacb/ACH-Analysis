@@ -304,6 +304,43 @@ def _resplit_eda(pid: str, eda: dict, qc: pd.DataFrame) -> None:
             "segment_decisions.csv (with a reason). Saved to eda_split_problems.csv.")
 
 
+EDA_METHODS = ("cvxeda", "highpass")
+SENSITIVITY_COLUMNS = ["participant_id", "run_id", "run_type", "segment"] + [
+    f"{m}_{meth}" for m in ("scl", "scr_freq", "phasic_area") for meth in (*EDA_METHODS, "diff")]
+
+
+def _eda_method_sensitivity(pid, runs, segments, qc, eda, rows) -> pd.DataFrame:
+    """Mean SCL, SCR frequency and phasic area per segment from cvxEDA and from the 0.05 Hz
+    high-pass split, side by side (diff = cvxeda - highpass), to report how much the split
+    method changes the results.
+
+    rows: the run rows already computed with EDA_DECOMPOSITION. The other method gets the
+    same reviewed artefact regions filled in; the split check is not repeated for it.
+    The single session baseline is given once (run_id = baseline's run).
+    """
+    main = C.EDA_DECOMPOSITION.lower()
+    by = {main: rows}
+    df = eda["eda"]
+    bad = measures.eda_bad_mask(df, eda["ignore"], eda["exclude"])
+    for meth in EDA_METHODS:
+        if meth not in by:
+            scl, scr = eda_mod.split_tonic_phasic(df["eda_clean"].to_numpy(), eda["fs"], bad, meth)
+            by[meth] = measures.run_rows(pid, runs, segments, qc, None, {**eda, "eda": df.assign(scl=scl, scr=scr)})
+    out = []
+    for i in range(len(rows)):
+        for seg in measures.EDA_SEGMENTS:
+            if (seg == "baseline" and i > 0) or pd.isna(rows[f"duration_s_{seg}"].iloc[i]):
+                continue        # baseline once; runs without this segment (e.g. no MIST) left out
+            r = {"participant_id": pid, "run_id": rows["run_id"].iloc[i],
+                 "run_type": rows["run_type"].iloc[i] if seg != "baseline" else "baseline", "segment": seg}
+            for m in ("scl", "scr_freq", "phasic_area"):
+                for meth in EDA_METHODS:
+                    r[f"{m}_{meth}"] = by[meth][f"{m}_{seg}"].iloc[i]
+                r[f"{m}_diff"] = r[f"{m}_cvxeda"] - r[f"{m}_highpass"]
+            out.append(r)
+    return pd.DataFrame(out, columns=SENSITIVITY_COLUMNS)
+
+
 def compute(pid: str, files: dict | None = None, demographics: pd.DataFrame | None = None) -> dict | None:
     """Returns {"runs": run-table rows, "participant": one-row participant table}."""
     out = participant_dir(pid)
@@ -344,6 +381,9 @@ def compute(pid: str, files: dict | None = None, demographics: pd.DataFrame | No
 
     rows = measures.run_rows(pid, runs, segments, qc, ecg_in, eda)
     person = measures.participant_row(pid, rows)
+    if eda is not None:
+        _eda_method_sensitivity(pid, runs, segments, qc, eda, rows).to_csv(
+            out / "eda_method_sensitivity.csv", index=False)
 
     # behaviour (from the session JSON): FP rates per run and per participant, one nu per participant
     try:
@@ -459,6 +499,8 @@ def analyse() -> dict:
     desc.to_csv(res_dir / "descriptive_summary.csv", index=False)
     desc_scr.to_csv(res_dir / "descriptive_scr_by_run_type.csv", index=False)
     supp.to_csv(res_dir / "supplementary_demographics.csv", index=False)
+    _collect("eda_method_sensitivity.csv", SENSITIVITY_COLUMNS).to_csv(
+        res_dir / "eda_method_sensitivity.csv", index=False)
     print(f"Saved results to {res_dir}")
     return {"table": table, "runs": runs, "statistics": results, "descriptives": desc,
             "descriptives_scr": desc_scr, "supplementary": supp, "ecg_log": ecg_log}

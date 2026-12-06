@@ -376,6 +376,9 @@ def test_full_analysis(synth):
     assert st.loc["H2: FP rate (all words) ~ dRMSSD + group (expect <0)", "model"].startswith(("binomial", "quasi"))
     for f in ("participant_table", "run_table", "statistics", "descriptive_summary", "descriptive_scr_by_run_type"):
         assert (C.DERIVED_DIR / "results" / f"{f}.csv").exists()
+    sens = pd.read_csv(C.DERIVED_DIR / "results" / "eda_method_sensitivity.csv")
+    assert len(sens) == 6 * (1 + 4)                                         # 1 baseline + 4 MIST tasks
+    assert sens[["scl_cvxeda", "scl_highpass", "scr_freq_cvxeda", "scr_freq_highpass"]].notna().any().all()
     log = pd.read_csv(C.DERIVED_DIR / "logs" / "ecg_corrected_beats.csv")
     assert len(log) == 6 * (1 + 4 * 2) and "pct_beats_corrected" in log      # 1 baseline + 4 x (task, post)
 
