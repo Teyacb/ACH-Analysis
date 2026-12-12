@@ -5,7 +5,7 @@ comparison, which uses the run table.
 
     H1        paired t-tests, stress vs non-stress MIST (RMSSD, SCL)
     check     paired t-tests, stress MIST vs baseline (manipulation check)
-    SCR       paired t-test, stress vs non-stress MIST (secondary, uncorrected)
+    SCR       paired t-tests, stress vs non-stress MIST, SCR frequency and phasic area (secondary, uncorrected)
     H2        ANCOVA  delta_rmssd ~ group + baseline RMSSD (primary); unadjusted and
               baseline t-tests; binomial (logit) yes / silent ~ delta_rmssd + group for
               all words (primary), negative and positive words (secondary);
@@ -166,6 +166,7 @@ def run_all(table: pd.DataFrame, runs: pd.DataFrame) -> pd.DataFrame:
         paired(t, "scl_stress", "scl_baseline", "Manipulation check: SCL stress MIST vs baseline (expect >0)",
                "manipulation check"),
         paired(t, "scr_freq_stress", "scr_freq_nonstress", "SCR frequency stress vs non-stress MIST", "secondary"),
+        paired(t, "phasic_area_stress", "phasic_area_nonstress", "Phasic area stress vs non-stress MIST", "secondary"),
         linear("delta_rmssd ~ patient + rmssd_baseline", t, "patient",
                "H2: dRMSSD patients vs controls, adjusted for baseline RMSSD (ANCOVA, expect <0)", "primary"),
         group_ttest(t, "delta_rmssd", "H2: dRMSSD patients vs controls, unadjusted", "secondary"),

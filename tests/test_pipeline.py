@@ -377,6 +377,8 @@ def test_full_analysis(synth):
     assert h1["model"] == "paired t-test" and h1["estimate"] < 0 and h1["p"] < 0.05
     assert st.loc["H1: SCL stress vs non-stress MIST (expect >0)", "estimate"] > 0
     assert st.loc["SCR frequency stress vs non-stress MIST", "estimate"] > 0
+    assert np.isfinite(st.loc["Phasic area stress vs non-stress MIST", "estimate"])
+    assert st.loc["Phasic area stress vs non-stress MIST", "model"] == "paired t-test"
     assert st.loc["H2: FP rate (all words) ~ dRMSSD + group (expect <0)", "model"].startswith(("binomial", "quasi"))
     for f in ("participant_table", "run_table", "statistics", "descriptive_summary", "descriptive_scr_by_run_type"):
         assert (C.DERIVED_DIR / "results" / f"{f}.csv").exists()
