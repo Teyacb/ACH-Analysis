@@ -417,6 +417,7 @@ def compute(pid: str, files: dict | None = None, demographics: pd.DataFrame | No
     person = pd.DataFrame([person]).reindex(columns=TABLE_COLUMNS)
     rows.to_csv(out / "run_rows.csv", index=False)
     person.to_csv(out / "participant_row.csv", index=False)
+    (out / "compute_state.json").write_text(json.dumps({"review_hash": review.review_state_hash(pid)}))
     return {"runs": rows, "participant": person}
 
 
@@ -460,9 +461,78 @@ def _numeric(table, skip):
     return table
 
 
+def results_current(pid) -> bool:
+    """False when the review sheets or segment times changed after the measures were computed."""
+    p = participant_dir(pid) / "compute_state.json"
+    if not p.exists():
+        return False
+    return json.loads(p.read_text()).get("review_hash") == review.review_state_hash(pid)
+
+
+def _settings_snapshot() -> dict:
+    out = {}
+    for k, v in vars(C).items():
+        if k.isupper():
+            try:
+                out[k] = json.loads(json.dumps(v, default=str))
+            except TypeError:
+                out[k] = str(v)
+    return out
+
+
+def _write_run_log(table, outdated) -> None:
+    """Append one row per analysis run (settings, versions); list who was left out and why."""
+    import platform
+    from datetime import datetime
+    from importlib import metadata
+    log_dir = C.DERIVED_DIR / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    now = datetime.now()
+    snap = f"settings_{now.strftime('%Y%m%dT%H%M%S')}.json"
+    (log_dir / snap).write_text(json.dumps(_settings_snapshot(), indent=1, sort_keys=True))
+    pkgs = {}
+    for name in ("numpy", "pandas", "scipy", "statsmodels", "neurokit2"):
+        try:
+            pkgs[name] = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            pkgs[name] = "not installed"
+    included = set(table["participant_id"].astype(str)) if len(table) else set()
+    left_out = []
+    for pid in sorted(discover_participants()):
+        if pid in included:
+            continue
+        if pid in outdated:
+            why = "results outdated: review sheets or segment times changed after compute; run compute again"
+        elif not (participant_dir(pid) / "stage1.json").exists():
+            why = "stage 1 not run"
+        elif not review.is_reviewed(pid):
+            why = f"review incomplete {review.review_status(pid)}"
+        else:
+            why = "no participant row (see missing_and_errors.txt)"
+        left_out.append({"participant_id": pid, "reason": why})
+    pd.DataFrame(left_out, columns=["participant_id", "reason"]).to_csv(
+        log_dir / "participants_not_analysed.csv", index=False)
+    row = {"time": now.isoformat(timespec="seconds"), "python": platform.python_version(), **pkgs,
+           "settings_file": snap, "allow_unreviewed": C.ALLOW_UNREVIEWED, "n_analysed": len(included),
+           "n_left_out": len(left_out), "n_outdated": len(outdated),
+           "unreviewed_in_table": bool(len(table) and
+                                       not table["reviewed"].astype(str).str.lower().eq("true").all())}
+    path = log_dir / "run_log.csv"
+    new = pd.DataFrame([row])
+    if path.exists():
+        new = pd.concat([pd.read_csv(path), new], ignore_index=True)
+    new.to_csv(path, index=False)
+
+
 def analyse() -> dict:
     table = _collect("participant_row.csv", TABLE_COLUMNS)
     runs = _collect("run_rows.csv", RUN_COLUMNS)
+    outdated = {str(p) for p in table["participant_id"] if not results_current(str(p))}
+    if outdated:
+        print(f"WARNING: results of {sorted(outdated)} are outdated (review sheets or segment times changed "
+              f"after compute); they are left out. Run compute again for them.")
+        table = table[~table["participant_id"].astype(str).isin(outdated)].reset_index(drop=True)
+        runs = runs[~runs["participant_id"].astype(str).isin(outdated)].reset_index(drop=True)
     qc = [pd.read_csv(p, dtype={"run_id": str}).assign(participant_id=p.parent.name)
           for p in sorted((C.DERIVED_DIR / "participants").glob("*/segment_qc_final.csv"))]
     ecg_log = pd.concat(qc, ignore_index=True).reindex(columns=ECG_LOG_COLUMNS) if qc else \
@@ -480,11 +550,18 @@ def analyse() -> dict:
             "recovery_reached", "has_mist"} | {c for c in runs.columns if "_keep_" in c}
     table = _numeric(table, text)
     runs = _numeric(runs, text)
+    _write_run_log(table, outdated)
+    provisional = res_dir / "PROVISIONAL_unreviewed_participants_included.txt"
+    if len(table) and not table["reviewed"].astype(str).str.lower().eq("true").all():
+        provisional.write_text("Some participants in these tables have not completed the review "
+                               "(config.ALLOW_UNREVIEWED = True). Demo or provisional results only; do not report.\n")
+    elif provisional.exists():
+        provisional.unlink()
     table.to_csv(res_dir / "participant_table.csv", index=False)
     runs.to_csv(res_dir / "run_table.csv", index=False)
     # Trial table (one row per trial, all participants) so trial-level analyses remain possible.
     tr = [pd.read_csv(p, dtype={"run_id": str}).assign(participant_id=p.parent.name)
-          for p in sorted((C.DERIVED_DIR / "participants").glob("*/trials.csv"))]
+          for p in sorted((C.DERIVED_DIR / "participants").glob("*/trials.csv")) if p.parent.name not in outdated]
     trials = pd.concat([f for f in tr if len(f)], ignore_index=True) if any(len(f) for f in tr) else \
         pd.DataFrame(columns=["participant_id", "run_id"])
     trials = trials.merge(runs[["participant_id", "run_id", "run_number", "run_type", "group"]],

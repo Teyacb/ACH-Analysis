@@ -311,6 +311,7 @@ def test_review_decisions_and_20pct_rule(synth):
     seg.loc[m, "ecg_decision"] = "exclude"
     seg.loc[m, "reason"] = "electrode came off"
     seg.to_csv(d / "segment_decisions.csv", index=False)
+    review.mark_all_windows_checked(pid)
     out = pipeline.compute(pid)
     rows, person = out["runs"].set_index("run_id"), out["participant"].iloc[0]
     assert list(rows["run_type"]) == ["none", "stress", "stress", "non-stress", "non-stress"]
@@ -346,6 +347,7 @@ def test_manual_peak_removal(synth):
     eda_ans = simulated_review.expected_decisions(pid)[1]
     for _, a in eda_ans[eda_ans["type"] == review.MANUAL_EDA_SPAN].iterrows():
         review.add_eda_exclude_span(pid, *(float(v) for v in a["new_time_s"].split("-")))
+    review.mark_all_windows_checked(pid)
     base = pipeline.compute(pid)["runs"]
     peaks = pd.read_csv(pipeline.participant_dir(pid) / "rpeaks_final.csv")
     target = peaks[(peaks.time_s > 100) & (peaks.time_s < 200)].iloc[5]["time_s"]
@@ -355,6 +357,8 @@ def test_manual_peak_removal(synth):
     after = pipeline.compute(pid)["runs"]
     peaks2 = pd.read_csv(pipeline.participant_dir(pid) / "rpeaks_final.csv")
     assert len(peaks2) == len(peaks) - 1
+    # the review graph draws the same corrected peaks the results use
+    assert list(review.ReviewApp(pid, mode="view").corrected()[0]) == list(peaks2["sample"])
     assert after["rmssd_baseline"].iloc[0] != base["rmssd_baseline"].iloc[0]
 
 
@@ -448,6 +452,7 @@ def test_missing_eda_channel_skips_only_eda(synth, tmp_path):
         flags = pd.read_csv(f, keep_default_na=False)
         flags["decision"] = "accept"
         flags.to_csv(f, index=False)
+        review.mark_all_windows_checked("ACHI_2026_906")
         p = pipeline.compute("ACHI_2026_906")["participant"].iloc[0]
         assert np.isfinite(p["rmssd_stress"]) and np.isnan(p["scl_stress"]) and p["pct_removed_eda"] == 100
         log = (C.DERIVED_DIR / "logs" / "missing_and_errors.txt").read_text()
@@ -590,3 +595,110 @@ def test_participant_without_recording_still_gets_behaviour(synth, tmp_path):
     finally:
         C.DATA_DIR, C.DERIVED_DIR, C.PARTICIPANTS_FILE = old
         C.set_paths(C.DATA_DIR, C.DERIVED_DIR)
+
+
+# ---------------------------------------------------------------- review workflow
+def test_flags_close_together_share_a_group():
+    f = pd.DataFrame({"time_s": [10.0, 12.0, 40.0, 11.0, 100.0], "end_s": [np.nan, np.nan, np.nan, np.nan, 130.0]})
+    assert list(review._group_ids(f, 5.0)) == [0, 0, 1, 0, 2]
+    f = pd.DataFrame({"time_s": [10.0, 50.0, 131.0], "end_s": [60.0, np.nan, np.nan]})     # a long span reaches flag 2
+    assert list(review._group_ids(f, 5.0)) == [0, 0, 1]
+
+
+def test_window_check_and_uncertain_block_results(synth):
+    pid = "ACHI_2026_904"
+    d = review.review_dir(pid)
+    for kind in ("ecg", "eda"):
+        f = pd.read_csv(d / f"flags_{kind}.csv", keep_default_na=False)
+        f["decision"] = "accept"
+        f.to_csv(d / f"flags_{kind}.csv", index=False)
+    review.mark_all_windows_checked(pid)
+    assert review.is_reviewed(pid)
+    w = review.read_windows(pid, "ecg")                       # un-check one window: blocked
+    review.mark_window_checked(pid, "ecg", w["window_id"].iloc[0], checked=False)
+    assert not review.is_reviewed(pid) and review.review_status(pid)["windows_ecg"][0] == len(w) - 1
+    review.mark_window_checked(pid, "ecg", w["window_id"].iloc[0])
+    assert review.is_reviewed(pid)
+    f = pd.read_csv(d / "flags_ecg.csv", keep_default_na=False)    # "uncertain" is not a decision
+    f.loc[0, "decision"] = "uncertain"
+    f.to_csv(d / "flags_ecg.csv", index=False)
+    assert not review.is_reviewed(pid)
+    assert pipeline.compute(pid) is None
+    f.loc[0, "decision"] = "accept"
+    f.to_csv(d / "flags_ecg.csv", index=False)
+    assert review.is_reviewed(pid)
+    # window quality is a label only; every window has one and the checks survive a stage-1 re-run
+    assert set(w["quality"]) <= {"good", "check", "poor"} and (w["segment"].isin(["baseline", "task", "post"])).all()
+    assert pipeline.preprocess(pid) and review.is_reviewed(pid)
+
+
+def test_edit_log_undo_and_view_mode(synth, monkeypatch):
+    from achi_pipeline import editlog
+    monkeypatch.setenv("ACHI_REVIEWER", "tester")
+    pid = "ACHI_2026_905"
+    app = review.ReviewApp(pid)
+    i = 0
+    before = str(app.tables["ecg"].loc[i, "decision"])
+    app.set_decision("ecg", i, "remove_peak", "", "spike")
+    assert pd.read_csv(app.rdir / "flags_ecg.csv", keep_default_na=False).loc[i, "decision"] == "remove_peak"
+    app.set_decision("ecg", i, "accept", "", "looked again")
+    app.undo("ecg")                                            # back to remove_peak
+    assert app.tables["ecg"].loc[i, "decision"] == "remove_peak"
+    app.undo("ecg")                                            # back to the original
+    assert app.tables["ecg"].loc[i, "decision"] == before
+    log = editlog.read_log(pid, "ecg")
+    log = log[log["action"].isin(["edit", "undo"])]            # earlier tests also logged window checks
+    assert list(log["action"]) == ["edit", "edit", "undo", "undo"] and set(log["reviewer"]) == {"tester"}
+    assert editlog.last_undoable(pid, "ecg") is None           # the log keeps every row; nothing left to undo
+    app.set_segment_decision("run-2", "task", "ecg", "exclude", "test")
+    assert len(editlog.read_log(pid, "segments")) == 1
+    app.add_flag("ecg", 200.0, notes="missed by the flags")
+    assert review.MANUAL_ECG_FLAG in set(pd.read_csv(app.rdir / "flags_ecg.csv", keep_default_na=False)["type"])
+    view = review.ReviewApp(pid, mode="view")
+    with pytest.raises(PermissionError):
+        view.set_decision("ecg", 0, "accept")
+    with pytest.raises(PermissionError):
+        view.undo("ecg")
+
+
+def test_review_plots_draw(synth):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    app = review.ReviewApp("ACHI_2026_905", mode="view")
+    for kind in ("ecg", "eda"):
+        for fig in (app.plot_flag(kind, 0, show=False), app.plot_window(kind, 0, show=False),
+                    app.plot_quality(kind, show=False)):
+            plt.close(fig)
+
+
+def test_results_are_outdated_after_review_changes(synth):
+    from achi_pipeline import simulated_review
+    pid = "ACHI_2026_906"
+    simulated_review.apply(pid, error_rate=0.0)
+    pipeline.compute(pid)
+    assert pipeline.results_current(pid)
+    f = review.review_dir(pid) / "flags_ecg.csv"
+    flags = pd.read_csv(f, keep_default_na=False)
+    flags.loc[0, "notes"] = "changed my mind"
+    flags.to_csv(f, index=False)
+    assert not pipeline.results_current(pid)
+    pipeline.compute(pid)
+    assert pipeline.results_current(pid)
+    review.mark_window_checked(pid, "ecg", review.read_windows(pid, "ecg")["window_id"].iloc[0], checked=False)
+    assert pipeline.results_current(pid)                       # checking windows does not change the results
+
+
+def test_run_log_lists_who_was_left_out(synth):
+    from achi_pipeline import simulated_review
+    for pid in ("ACHI_2026_901", "ACHI_2026_902"):
+        simulated_review.apply(pid, error_rate=0.0)
+        pipeline.compute(pid)
+    table = pd.read_csv(pipeline.participant_dir("ACHI_2026_901") / "participant_row.csv")
+    pipeline._write_run_log(table, outdated={"ACHI_2026_902"})      # as analyse() does: outdated rows are dropped first
+    out = pd.read_csv(C.DERIVED_DIR / "logs" / "participants_not_analysed.csv")
+    reasons = dict(zip(out["participant_id"], out["reason"]))
+    assert "outdated" in reasons["ACHI_2026_902"] and "ACHI_2026_901" not in reasons
+    log = pd.read_csv(C.DERIVED_DIR / "logs" / "run_log.csv")
+    assert {"settings_file", "python", "n_analysed", "n_left_out", "n_outdated"} <= set(log.columns)
+    assert (C.DERIVED_DIR / "logs" / log["settings_file"].iloc[-1]).exists()

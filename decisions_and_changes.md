@@ -10,6 +10,20 @@ The code in `achi_pipeline/` now follows your latest script outline. Where the o
 - Tick a change off (`[x]`) once your script says it.
 - Put anything you're unsure about in the notes section at the end.
 
+## Settled by the script outline (Dec 2026)
+
+The script outline is now the final plan. It settles these choices, and the code defaults already match:
+- **1 ν fit:** silent-trial responses from all runs, including the run-1 neutral block (`HGF_LIKELIHOOD_TRIALS = "silent"`).
+- **2 Recovery time:** the first 30-s window (5-s steps, 5 min after the stress MIST) at or above the baseline mean (`RECOVERY_SD_BELOW = 0.0`, `RECOVERY_SUSTAIN_WINDOWS = 1`).
+- **4 Multiple comparisons:** none for now (`HOLM_CORRECTION = False`); revisit later (Holm or FDR).
+- **14 Post-task window:** 300 s after MIST-Feedback-2, kept, with the overlap with VAS3 and Trial-TT-2 stated as a limitation.
+- **17 SCR split and measures:** cvxEDA (`EDA_DECOMPOSITION = "cvxeda"`); the 0.05 Hz high-pass is only a sensitivity check. SCRs are counted on the phasic component. SCR frequency and phasic area are secondary and descriptive, compared paired between stress and non-stress without correction. The text of decision 17(c) below predates this.
+- **13 Run types:** `manipulationValence`.
+
+Still not written in the script, so the code default stands until someone decides: 3 (settled by design), 5, 6, 7, 8, 9, 10, 11, 12, 15, 16.
+
+Review workflow added from the Nov 27 plan: `uncertain` option, flag grouping, quality score, full window check, corrected-peak redraw, view / edit modes, undo, edit logs, result blocking, outdated-results marking, run log and settings snapshot (see README, "Reviewing").
+
 ## Decisions to make
 
 Sixteen choices are open (item 13, run types, was settled on 21 Nov). The code currently runs with the default shown; items 1–4 change results the most.

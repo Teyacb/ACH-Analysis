@@ -20,7 +20,7 @@ You only do this once. Type the commands in a **terminal**: *Terminal* on Mac, *
    source .venv/bin/activate          # Windows: .venv\Scripts\activate
    pip install -r requirements.txt
    ```
-4. **Check it works:** `python -m pytest tests -q` should end with `29 passed`.
+4. **Check it works:** `python -m pytest tests -q` should end with all tests passing (the count changes as tests are added).
 
 **Every time you come back:** open a terminal, `cd` into this folder, and run `source .venv/bin/activate` (Windows: `.venv\Scripts\activate`). Then you can type `python ...` commands, or `python -m jupyter lab` to open the notebooks. (If you move this folder, the plain `jupyter` command inside `.venv` stops working; `python -m jupyter lab` still works, or recreate `.venv`.)
 
@@ -29,7 +29,7 @@ You only do this once. Type the commands in a **terminal**: *Terminal* on Mac, *
 ```bash
 python make_synthetic_data.py     # 1. make 10 fake participants (already done once)
 python run_synthetic_demo.py      # 2. run the whole pipeline on them, with a simulated reviewer (~15 s)
-python -m pytest tests -q         # 3. run the 29 automated checks
+python -m pytest tests -q         # 3. run the automated checks
 ```
 
 Then open **`phsyiological_data_analysis.ipynb`** in Jupyter Lab. With `USE_SYNTHETIC = True` (the default) it runs on the fake data, so you can try every step, including the interactive review, safely.
@@ -84,6 +84,25 @@ After reading each file, fill in the last column: one or two sentences on what i
 | 10 | `hgf.py` | Fits ν per participant (3-level binary HGF + prior-weighting response model), plus `parameter_recovery()`. | |
 | – | `synthetic.py` | Generates the fake participants and records the ground truth (true heartbeats, every injected artefact). | |
 | – | `simulated_review.py` | **Synthetic data only.** Works out what a careful reviewer would decide for every flag (`expected_decisions`), fills the review sheets with realistic occasional mistakes (`apply`), and scores any review, including yours, against that answer key (`score`). Also computes the true RMSSD per segment (`true_rmssd`). | |
+
+## Reviewing (stage 2)
+
+```python
+app = review.ReviewApp("ACHI_2026_001", reviewer="initials")   # mode="view" to look without being able to change anything
+app.show("ecg")            # flags, one at a time; flags less than 5 s apart are shaded together (decisions stay separate)
+app.show_windows("ecg")    # every ~60 s window, flagged or not; opens at the first unchecked one
+app.plot_quality("ecg")    # % unusable per window (green good, orange check, red poor). A label only: it never excludes anything
+app.undo("ecg")            # reverse the last edit
+app.add_flag("ecg", 512.4, 518.0, decision="exclude_span", notes="movement")   # a problem the flags missed
+```
+- Decisions: `accept`, `uncertain` (counts as undecided; resolve it before results), and the ECG / EDA options listed at the top of `review.py`.
+- Graphs show the peaks after your corrections (grey rings = the automatic peaks), the same ones the results use.
+- Results are blocked for a participant until every flag has a decision other than `uncertain` **and** every window of every recorded signal is checked (`config.REQUIRE_WINDOW_CHECK`). `ALLOW_UNREVIEWED = True` overrides this for demos; the tables then say `reviewed = False` and `results/PROVISIONAL_...txt` is written.
+- Every edit is added to `derived/participants/<pid>/review/edit_log_ecg.csv`, `edit_log_eda.csv` or `edit_log_segments.csv` (who, when, before, after, notes). Rows are never deleted; an undo is a new row. The reviewer name is `reviewer=` or the `ACHI_REVIEWER` environment variable, else the computer's user name. Recordings are never changed.
+- If you change a flag decision, a segment decision or the segment times after stage 3, that participant's results are marked outdated: they are left out of stage 4 (and listed in `logs/participants_not_analysed.csv`) until you run stage 3 again. Checking windows does not make results outdated.
+- Each stage-4 run adds a row to `logs/run_log.csv` (package versions, number analysed and left out) and saves the settings it used as `logs/settings_<time>.json`.
+- Logs and real data stay off GitHub: `derived/` and `Data/` are in `.gitignore`. Check that logs hold only participant IDs.
+- Stage 1 files written before this workflow have no window files: run stage 1 again (decisions are kept).
 
 ## Synthetic data
 

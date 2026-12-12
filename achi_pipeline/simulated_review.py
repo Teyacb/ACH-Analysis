@@ -30,7 +30,7 @@ import numpy as np
 import pandas as pd
 
 from . import config as C
-from .review import MANUAL_EDA_SPAN, add_eda_exclude_span, review_dir
+from .review import MANUAL_EDA_SPAN, add_eda_exclude_span, mark_all_windows_checked, review_dir
 
 MATCH_S = 0.04      # a peak within 40 ms of a true R wave is "on" it
 SEARCH_S = 0.15     # tolerance used by apply_review to find the peak a flag refers to
@@ -214,6 +214,7 @@ def apply(pid, error_rate: float = 0.05, seed: int = 0) -> pd.DataFrame:
     seg = seg.drop(columns=["ecg_decision", "eda_decision", "reason"]).merge(
         seg_ans, on=["run_id", "segment"], how="left")
     seg.to_csv(d / "segment_decisions.csv", index=False)
+    mark_all_windows_checked(pid, reviewer="simulated reviewer", notes="practice data")
     return pd.DataFrame(log)
 
 

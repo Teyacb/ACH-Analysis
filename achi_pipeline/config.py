@@ -152,6 +152,12 @@ ECG_EXCLUDE_PCT = 20.0
 # Set a number (e.g. 50) to also exclude segments automatically above that % removed.
 EDA_EXCLUDE_PCT = None
 ALLOW_UNREVIEWED = False        # True = compute measures without a review file (marked reviewed=False)
+# Review workflow (outline: visual check)
+REQUIRE_WINDOW_CHECK = True     # every window of every recorded signal must be marked checked before measures are computed
+CHECK_WINDOW_S = 60.0           # target length of the windows the reviewer steps through (a segment is cut into equal parts)
+FLAG_GROUP_GAP_S = 5.0          # ECG flags closer than this share one review group (decisions stay separate)
+QUALITY_CHECK_PCT = 5.0         # window quality: >= this % unusable (or any flag) = "check"
+QUALITY_POOR_PCT = 20.0         # >= this % unusable = "poor"
 
 # --------------------------------------------------------------------------
 # Recovery time (outline 5.2)
