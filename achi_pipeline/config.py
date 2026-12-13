@@ -152,6 +152,10 @@ ECG_EXCLUDE_PCT = 20.0
 # Set a number (e.g. 50) to also exclude segments automatically above that % removed.
 EDA_EXCLUDE_PCT = None
 ALLOW_UNREVIEWED = False        # True = compute measures without a review file (marked reviewed=False)
+# Window-by-window review (ReviewApp): each analysis segment is cut into equal windows of about
+# this length (s). "Flagged windows" mode shows only windows with a flag; "All windows" every one.
+REVIEW_WINDOW_S = {"ecg": 10.0, "eda": 60.0}
+REVIEW_CONTEXT_S = {"ecg": 2.0, "eda": 15.0}   # signal shown either side of the window, for context
 
 # --------------------------------------------------------------------------
 # Recovery time (outline 5.2)

@@ -30,7 +30,7 @@ import numpy as np
 import pandas as pd
 
 from . import config as C
-from .review import MANUAL_EDA_SPAN, add_eda_exclude_span, review_dir
+from .review import MANUAL_ECG_EDIT, MANUAL_EDA_SPAN, add_eda_exclude_span, review_dir
 
 MATCH_S = 0.04      # a peak within 40 ms of a true R wave is "on" it
 SEARCH_S = 0.15     # tolerance used by apply_review to find the peak a flag refers to
@@ -62,6 +62,7 @@ def expected_decisions(pid) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     fs = float(arr["fs"])
     peaks = arr["peaks_auto"] / fs
     ecg = pd.read_csv(d / "flags_ecg.csv", keep_default_na=False)
+    ecg = ecg[ecg["type"] != MANUAL_ECG_EDIT]           # the reviewer's own edits are not flags
     eda = pd.read_csv(d / "flags_eda.csv", keep_default_na=False)
 
     bursts = arts[(arts["signal"] == "ecg") & (arts["type"] == "movement_burst")]
@@ -180,10 +181,11 @@ def apply(pid, error_rate: float = 0.05, seed: int = 0) -> pd.DataFrame:
 
     ecg = pd.read_csv(d / "flags_ecg.csv", keep_default_na=False)
     log = []
-    for i, a in ecg_ans.iterrows():
+    for _, a in ecg_ans.iterrows():
         dec, new_t, note, mistake = a["decision"], a["new_time_s"], a["notes"], False
         if dec != "accept" and rng.random() < error_rate:
             dec, new_t, note, mistake = "accept", "", "looks fine", True
+        i = ecg.index[ecg["flag_id"].astype(str) == str(a["flag_id"])][0]
         ecg.loc[i, ["decision", "new_time_s", "notes"]] = [dec, new_t, note]
         log.append({"participant_id": pid, "signal": "ecg", "flag_id": a["flag_id"], "type": a["type"],
                     "time_s": a["time_s"], "correct_decision": a["decision"], "decision": dec,
@@ -224,6 +226,8 @@ def score(pid) -> pd.DataFrame:
     rows = []
     for sig, ans in (("ecg", ecg_ans), ("eda", eda_ans)):
         given = pd.read_csv(d / f"flags_{sig}.csv", keep_default_na=False)
+        if sig == "ecg":
+            given = given[given["type"] != MANUAL_ECG_EDIT]
         for (_, a), (_, g) in zip(ans.iterrows(), given.iterrows()):
             ok = str(g["decision"]) == a["decision"]
             if ok and a["decision"] in ("add_peak", "move_peak"):

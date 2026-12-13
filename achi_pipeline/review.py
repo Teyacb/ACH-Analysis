@@ -1,4 +1,4 @@
-"""Outline 4: visual check of flagged values and keep / exclude decisions.
+"""Outline 4: visual check of the signal and keep / exclude decisions.
 
 Stage 1 writes, per participant, to derived/participants/<pid>/review/:
     flags_ecg.csv           every auto-corrected beat, residual RR flag and flatline span
@@ -10,10 +10,18 @@ A flag file is only written for a signal that was recorded. The reviewer fills t
 :class:`ReviewApp` in the notebook. Stage 3 calls :func:`apply_review` to turn the
 decisions into final peaks and segment exclusions.
 
-ECG decisions:  accept | add_peak | remove_peak | move_peak | exclude_span
+ReviewApp goes window by window (REVIEW_WINDOW_S in config: 10 s ECG, 60 s EDA):
+    "Flagged windows"  only windows that contain a flag (do these first)
+    "All windows"      every window of every analysis segment, to check unflagged signal too
+In any window you can add your own edit where nothing was flagged; it is saved as an extra
+row (type manual_edit for ECG, manual_span for EDA). Every change is logged in
+decision_log.csv, so decisions can be overridden or undone step by step; windows you have
+looked at in "All windows" mode are recorded in windows_checked_<signal>.csv.
+
+ECG decisions (heart beats):  accept | add_peak | remove_peak | move_peak | exclude_span
                 (new_time_s: the new peak time for add/move; for exclude_span either the
                  end time, or "start-end" to exclude an exact range, e.g. "512.4-518.0")
-EDA decisions:  accept (= is an artifact, removed) | not_artifact | exclude_span
+EDA decisions (skin conductance):  accept (= is an artifact, removed) | not_artifact | exclude_span
                 (exclude_span: new_time_s = "start-end" for an exact range, or the end time,
                  or blank for the flag's own region. A missed artefact in a segment without
                  any EDA flag is added with add_eda_exclude_span(pid, start_s, end_s).)
@@ -25,6 +33,7 @@ corrected beats cover > ECG_EXCLUDE_PCT (20%) of the duration are always exclude
 from __future__ import annotations
 
 import json
+from datetime import datetime
 
 import numpy as np
 import pandas as pd
@@ -36,6 +45,26 @@ from .io_utils import participant_dir
 ECG_DECISIONS = ["", "accept", "add_peak", "remove_peak", "move_peak", "exclude_span"]
 EDA_DECISIONS = ["", "accept", "not_artifact", "exclude_span"]
 MANUAL_EDA_SPAN = "manual_span"      # flag type of a reviewer-added EDA exclude_span row
+MANUAL_ECG_EDIT = "manual_edit"      # flag type of a reviewer-added ECG decision (unflagged spot)
+MANUAL_TYPE = {"ecg": MANUAL_ECG_EDIT, "eda": MANUAL_EDA_SPAN}
+# decisions that can be added where nothing was flagged
+MANUAL_DECISIONS = {"ecg": ["add_peak", "remove_peak", "move_peak", "exclude_span"], "eda": ["exclude_span"]}
+SIGNAL_NAME = {"ecg": "ECG: heart beats (R-peaks, RR intervals, RMSSD)",
+               "eda": "EDA: skin conductance (SCL, SCRs)"}
+DECISION_HELP = {
+    "ecg": {
+        "accept": "detection / automatic correction here is right; change nothing",
+        "add_peak": "a heartbeat was missed: add an R-peak at the given time",
+        "remove_peak": "a detected peak is not a heartbeat: delete the peak nearest the time (within 150 ms)",
+        "move_peak": "a peak is off the R wave: move it from its time to the new time",
+        "exclude_span": "ECG too noisy to fix beat by beat: drop this stretch (its beats are not used)",
+    },
+    "eda": {
+        "accept": "it is an artefact: removed from SCL / SCR measures",
+        "not_artifact": "it is real skin-conductance activity (e.g. a large SCR): keep it",
+        "exclude_span": "remove a stretch you choose (e.g. a jump the detector missed or under-covered)",
+    },
+}
 EDA_SEGMENTS = ("baseline", "task")     # SCL and SCR frequency are not calculated post-task
 
 
@@ -73,8 +102,10 @@ def build_flag_tables(pid, ecg_res, eda_res, segments) -> None:
         ecg_flags = _keep_in_segments(ecg_flags, segments)
         for col in ["decision", "new_time_s", "notes"]:
             ecg_flags[col] = ""
+        path = d / "flags_ecg.csv"
+        ecg_flags = _with_manual_rows(ecg_flags, path, MANUAL_ECG_EDIT)
         ecg_flags.insert(0, "flag_id", np.arange(len(ecg_flags)))
-        _write_preserving(ecg_flags, d / "flags_ecg.csv")
+        _write_preserving(ecg_flags, path)
 
     if eda_res is not None:
         eda_flags = eda_res["artifact_spans"].rename(columns={"start_s": "time_s"}).assign(type="eda_artifact")
@@ -82,13 +113,8 @@ def build_flag_tables(pid, ecg_res, eda_res, segments) -> None:
                                       segments[segments["segment"].isin(EDA_SEGMENTS)])
         for col in ["decision", "new_time_s", "notes"]:
             eda_flags[col] = ""
-        # keep spans the reviewer added by hand when stage 1 is run again
         path = d / "flags_eda.csv"
-        if path.exists():
-            old = pd.read_csv(path, keep_default_na=False)
-            manual = old[old["type"] == MANUAL_EDA_SPAN].drop(columns="flag_id", errors="ignore")
-            if len(manual):
-                eda_flags = pd.concat([eda_flags, manual.reindex(columns=eda_flags.columns)], ignore_index=True)
+        eda_flags = _with_manual_rows(eda_flags, path, MANUAL_EDA_SPAN)
         eda_flags.insert(0, "flag_id", np.arange(len(eda_flags)))
         _write_preserving(eda_flags, path)
 
@@ -101,6 +127,16 @@ def build_flag_tables(pid, ecg_res, eda_res, segments) -> None:
     qc["reason"] = ""
     _write_preserving(qc, d / "segment_decisions.csv", key=["run_id", "segment"],
                       keep_cols=["ecg_decision", "eda_decision", "reason"])
+
+
+def _with_manual_rows(flags, path, manual_type):
+    """Keep the rows the reviewer added by hand when stage 1 is run again."""
+    if path.exists():
+        old = pd.read_csv(path, keep_default_na=False)
+        manual = old[old["type"] == manual_type].drop(columns="flag_id", errors="ignore")
+        if len(manual):
+            flags = pd.concat([flags, manual.reindex(columns=flags.columns)], ignore_index=True)
+    return flags
 
 
 def _keep_in_segments(flags, segments):
@@ -247,6 +283,40 @@ def is_reviewed(pid) -> bool:
     return all(done == total for done, total in review_status(pid).values())
 
 
+def apply_ecg_decisions(peaks_auto, ecg_flags, fs, base_bad, pid="", quiet=False):
+    """(peaks after the ECG decisions, bad spans = base_bad + exclude_span ranges). Peaks inside
+    bad spans are kept here; apply_review drops them."""
+    peaks = np.sort(np.asarray(peaks_auto, int))
+    bad = [base_bad[["start_s", "end_s"]].astype(float)]
+    tol = int(0.15 * fs)  # 150 ms to find the peak a decision refers to
+    for _, f in ecg_flags.iterrows():
+        dec = str(f["decision"]).strip()
+        t = float(f["time_s"])
+        raw_new = str(f["new_time_s"]).strip()
+        if dec in ("", "accept"):
+            continue
+        if dec == "exclude_span" and "-" in raw_new[1:]:      # "start-end"
+            a_s, b_s = raw_new.split("-", 1) if not raw_new.startswith("-") else raw_new[1:].split("-", 1)
+            bad.append(pd.DataFrame({"start_s": [float(a_s)], "end_s": [float(b_s)]}))
+            continue
+        new_t = float(raw_new) if raw_new not in ("", "nan") else np.nan
+        if dec == "add_peak":
+            peaks = np.unique(np.append(peaks, int(round((new_t if np.isfinite(new_t) else t) * fs))))
+        elif dec == "remove_peak":
+            peaks = _remove_near(peaks, int(round(t * fs)), tol, quiet)
+        elif dec == "move_peak":
+            if not np.isfinite(new_t):
+                raise ValueError(f"{pid}: flag {f['flag_id']} move_peak needs new_time_s")
+            peaks = _remove_near(peaks, int(round(t * fs)), tol, quiet)
+            peaks = np.unique(np.append(peaks, int(round(new_t * fs))))
+        elif dec == "exclude_span":
+            end = new_t if np.isfinite(new_t) else (float(f["end_s"]) if str(f["end_s"]) not in ("", "nan") else t + 1)
+            bad.append(pd.DataFrame({"start_s": [min(t, end)], "end_s": [max(t, end)]}))
+        else:
+            raise ValueError(f"{pid}: unknown ECG decision '{dec}' (flag {f['flag_id']})")
+    return peaks, pd.concat(bad, ignore_index=True)
+
+
 def apply_review(pid, ecg, eda_res, segments):
     """Apply decisions. ``ecg`` = {"peaks_auto", "auto_corrections", "flatline", "fs"} or None.
 
@@ -258,37 +328,7 @@ def apply_review(pid, ecg, eda_res, segments):
         fs = ecg["fs"]
         peaks_auto = np.asarray(ecg["peaks_auto"], int)
         ecg_flags = pd.read_csv(d / "flags_ecg.csv", keep_default_na=False)
-        peaks = np.sort(peaks_auto)
-        bad = [ecg["flatline"][["start_s", "end_s"]]]
-        tol = int(0.15 * fs)  # 150 ms to find the peak a decision refers to
-
-        for _, f in ecg_flags.iterrows():
-            dec = str(f["decision"]).strip()
-            t = float(f["time_s"])
-            raw_new = str(f["new_time_s"]).strip()
-            if dec in ("", "accept"):
-                continue
-            if dec == "exclude_span" and "-" in raw_new[1:]:      # "start-end"
-                a_s, b_s = raw_new.split("-", 1) if not raw_new.startswith("-") else raw_new[1:].split("-", 1)
-                bad.append(pd.DataFrame({"start_s": [float(a_s)], "end_s": [float(b_s)]}))
-                continue
-            new_t = float(raw_new) if raw_new not in ("", "nan") else np.nan
-            if dec == "add_peak":
-                peaks = np.unique(np.append(peaks, int(round((new_t if np.isfinite(new_t) else t) * fs))))
-            elif dec == "remove_peak":
-                peaks = _remove_near(peaks, int(round(t * fs)), tol)
-            elif dec == "move_peak":
-                if not np.isfinite(new_t):
-                    raise ValueError(f"{pid}: flag {f['flag_id']} move_peak needs new_time_s")
-                peaks = _remove_near(peaks, int(round(t * fs)), tol)
-                peaks = np.unique(np.append(peaks, int(round(new_t * fs))))
-            elif dec == "exclude_span":
-                end = new_t if np.isfinite(new_t) else (float(f["end_s"]) if str(f["end_s"]) not in ("", "nan") else t + 1)
-                bad.append(pd.DataFrame({"start_s": [min(t, end)], "end_s": [max(t, end)]}))
-            else:
-                raise ValueError(f"{pid}: unknown ECG decision '{dec}' (flag {f['flag_id']})")
-
-        bad_spans = pd.concat(bad, ignore_index=True)
+        peaks, bad_spans = apply_ecg_decisions(peaks_auto, ecg_flags, fs, ecg["flatline"], pid=pid)
         # beats inside excluded spans are not usable
         peaks = peaks[~_inside(peaks / fs, bad_spans)]
         manual = diff_peaks(peaks_auto[~_inside(peaks_auto / fs, bad_spans)], peaks, fs, source="manual")
@@ -333,34 +373,9 @@ def eda_review_spans(pid) -> tuple[pd.DataFrame, pd.DataFrame]:
     if unknown:
         raise ValueError(f"{pid}: unknown EDA decision(s) {unknown} in flags_eda.csv")
     ignore = flags[dec == "not_artifact"][["time_s", "end_s"]]
-    spans = []
-    for _, f in flags[dec == "exclude_span"].iterrows():
-        t = float(f["time_s"])
-        raw_new = str(f["new_time_s"]).strip()
-        if "-" in raw_new[1:]:                                       # "start-end"
-            a_s, b_s = raw_new.split("-", 1) if not raw_new.startswith("-") else raw_new[1:].split("-", 1)
-            a, b = float(a_s), float(b_s)
-        elif raw_new not in ("", "nan"):                              # end time
-            a, b = t, float(raw_new)
-        else:                                                         # the flag's own region
-            a, b = t, (float(f["end_s"]) if str(f["end_s"]) not in ("", "nan") else t + 1)
-        spans.append({"start_s": min(a, b), "end_s": max(a, b)})
+    spans = [dict(zip(("start_s", "end_s"), exclude_span_range(f)))
+             for _, f in flags[dec == "exclude_span"].iterrows()]
     return ignore, pd.DataFrame(spans, columns=["start_s", "end_s"])
-
-
-def add_eda_exclude_span(pid, start_s: float, end_s: float, notes: str = "") -> None:
-    """Add an EDA region to exclude that has no flag (e.g. a jump the slope rule missed)."""
-    path = review_dir(pid) / "flags_eda.csv"
-    flags = pd.read_csv(path, keep_default_na=False)
-    if "new_time_s" not in flags:
-        flags["new_time_s"] = ""
-    segs = pd.read_csv(participant_dir(pid) / "segments.csv", dtype={"run_id": str})
-    hit = segs[(segs["start_s"] <= end_s) & (segs["end_s"] >= start_s) & segs["segment"].isin(EDA_SEGMENTS)]
-    row = {"flag_id": len(flags), "type": MANUAL_EDA_SPAN, "time_s": float(start_s), "end_s": float(end_s),
-           "run_id": ";".join(hit["run_id"].astype(str)), "segment": ";".join(hit["segment"]),
-           "decision": "exclude_span", "new_time_s": f"{start_s}-{end_s}", "notes": notes}
-    flags = pd.concat([flags, pd.DataFrame([row])], ignore_index=True)
-    flags.to_csv(path, index=False)
 
 
 def _inside(t, spans):
@@ -370,30 +385,432 @@ def _inside(t, spans):
     return m
 
 
-def _remove_near(peaks, target, tol):
+def _remove_near(peaks, target, tol, quiet=False):
     if len(peaks) == 0:
         return peaks
     j = np.argmin(np.abs(peaks - target))
     if abs(peaks[j] - target) <= tol:
         return np.delete(peaks, j)
-    print(f"  no peak within tolerance of sample {target}; nothing removed")
+    if not quiet:
+        print(f"  no peak within tolerance of sample {target}; nothing removed")
     return peaks
+
+
+# --------------------------------------------------------------------------
+# Editing decisions: save / override / clear / add by hand, with an undo log
+# --------------------------------------------------------------------------
+EDIT_COLS = ["decision", "new_time_s", "notes"]
+LOG_COLS = ["logged_at", "signal", "action", "flag_id", "before", "after", "window", "undone_at"]
+
+
+def _check_kind(kind) -> str:
+    k = str(kind).lower().strip()
+    if k not in ("ecg", "eda"):
+        raise ValueError(f"signal must be 'ecg' or 'eda', not {kind!r}")
+    return k
+
+
+def _flags_path(pid, kind):
+    return review_dir(pid) / f"flags_{_check_kind(kind)}.csv"
+
+
+def read_flags(pid, kind) -> pd.DataFrame:
+    """A review sheet as text, exactly as stored, with the edit columns present."""
+    f = pd.read_csv(_flags_path(pid, kind), keep_default_na=False, dtype=str)
+    for c in ["flag_id", "type", "time_s", "end_s", "run_id", "segment"] + EDIT_COLS:
+        if c not in f:
+            f[c] = ""
+    return f
+
+
+def _num(x) -> float:
+    try:
+        v = float(str(x).strip())
+    except ValueError:
+        return np.nan
+    return v if np.isfinite(v) else np.nan
+
+
+def _parse_range(raw):
+    """'512.4-518.0' -> (512.4, 518.0); anything else -> None."""
+    raw = str(raw).strip()
+    i = raw.find("-", 1)
+    if i < 0:
+        return None
+    a, b = _num(raw[:i]), _num(raw[i + 1:])
+    return (min(a, b), max(a, b)) if np.isfinite(a) and np.isfinite(b) else None
+
+
+def exclude_span_range(row) -> tuple[float, float]:
+    """(start, end) a row's exclude_span covers: new_time_s "start-end", or the end time, or
+    blank for the flag's own region (1 s for a flag without an end)."""
+    t = float(row["time_s"])
+    raw_new = str(row.get("new_time_s", "")).strip()
+    rng = _parse_range(raw_new)
+    if rng is not None:
+        return rng
+    end = _num(raw_new)
+    if not np.isfinite(end):
+        end = _num(row.get("end_s", ""))
+        end = end if np.isfinite(end) else t + 1
+    return min(t, end), max(t, end)
+
+
+def check_decision(kind, decision, new_time_s="", manual=False, time_s=None) -> None:
+    """Raise ValueError with a plain message when a decision can't be saved as given."""
+    kind = _check_kind(kind)
+    allowed = MANUAL_DECISIONS[kind] if manual else [d for d in (ECG_DECISIONS if kind == "ecg" else EDA_DECISIONS) if d]
+    other = "eda" if kind == "ecg" else "ecg"
+    other_only = set(ECG_DECISIONS if other == "ecg" else EDA_DECISIONS) - set(ECG_DECISIONS if kind == "ecg" else EDA_DECISIONS)
+    if decision not in allowed:
+        if decision in other_only:
+            raise ValueError(f"'{decision}' is an {other.upper()} decision; it can't be used on the {kind.upper()}. "
+                             f"{kind.upper()} decisions: {', '.join(allowed)}")
+        where = " where nothing was flagged" if manual else ""
+        raise ValueError(f"'{decision or '(blank)'}' is not a {kind.upper()} decision{where}. "
+                         f"Choose one of: {', '.join(allowed)}")
+    nt = str(new_time_s).strip()
+    if manual and not np.isfinite(_num(time_s)):
+        raise ValueError("Type the time in seconds (the 'time s' box).")
+    if decision == "move_peak" and not np.isfinite(_num(nt)):
+        raise ValueError("move_peak needs the time to move the peak to, in seconds.")
+    if decision == "add_peak" and nt and not np.isfinite(_num(nt)):
+        raise ValueError("The new peak time must be a number of seconds.")
+    if decision == "exclude_span":
+        if manual and not nt:
+            raise ValueError("exclude_span needs the end of the span, in seconds.")
+        if nt and not np.isfinite(_num(nt)) and _parse_range(nt) is None:
+            raise ValueError("For exclude_span type an end time (e.g. 518.0) or start-end (e.g. 512.4-518.0).")
+
+
+def _segments_at(pid, kind, a, b) -> tuple[str, str]:
+    segs = pd.read_csv(participant_dir(pid) / "segments.csv", dtype={"run_id": str})
+    if kind == "eda":
+        segs = segs[segs["segment"].isin(EDA_SEGMENTS)]
+    hit = segs[(segs["start_s"] <= b) & (segs["end_s"] >= a)]
+    return ";".join(hit["run_id"].astype(str)), ";".join(hit["segment"])
+
+
+def _manual_extent(decision, time_s, new_time_s) -> tuple[float, float]:
+    t = float(time_s)
+    if decision == "exclude_span":
+        rng = _parse_range(new_time_s)
+        return rng if rng is not None else (min(t, float(new_time_s)), max(t, float(new_time_s)))
+    if decision == "move_peak":
+        n = float(new_time_s)
+        return min(t, n), max(t, n)
+    return t, t
+
+
+def _row_dict(row) -> dict:
+    return {k: ("" if (isinstance(v, float) and np.isnan(v)) else str(v)) for k, v in dict(row).items()}
+
+
+def _log(pid, kind, action, flag_id="", before=None, after=None, window=None) -> None:
+    path = review_dir(pid) / "decision_log.csv"
+    row = {"logged_at": datetime.now().isoformat(timespec="seconds"), "signal": kind, "action": action,
+           "flag_id": str(flag_id), "before": json.dumps(before) if before is not None else "",
+           "after": json.dumps(after) if after is not None else "",
+           "window": json.dumps(window) if window is not None else "", "undone_at": ""}
+    pd.DataFrame([row], columns=LOG_COLS).to_csv(path, mode="a", header=not path.exists(), index=False)
+
+
+def _read_log(pid) -> pd.DataFrame:
+    path = review_dir(pid) / "decision_log.csv"
+    if not path.exists():
+        return pd.DataFrame(columns=LOG_COLS)
+    return pd.read_csv(path, keep_default_na=False, dtype=str)
+
+
+def save_decision(pid, kind, flag_id, decision, new_time_s="", notes="", time_s=None) -> None:
+    """Set or override the decision of one row of a review sheet (logged, so it can be undone).
+    time_s may only be changed on a row you added by hand."""
+    kind = _check_kind(kind)
+    flags = read_flags(pid, kind)
+    m = flags["flag_id"] == str(flag_id)
+    if not m.any():
+        raise KeyError(f"No {kind.upper()} flag {flag_id} for {pid}")
+    i = flags.index[m][0]
+    manual = flags.at[i, "type"] == MANUAL_TYPE[kind]
+    t = str(time_s).strip() if (manual and time_s not in (None, "")) else flags.at[i, "time_s"]
+    nt = str(new_time_s).strip()
+    if decision in ("accept", "not_artifact", "remove_peak"):
+        nt = ""                                      # not used by these decisions
+    check_decision(kind, decision, nt, manual, t)
+    before = _row_dict(flags.loc[i])
+    flags.loc[i, EDIT_COLS] = [decision, nt, str(notes)]
+    if manual:
+        a, b = _manual_extent(decision, t, nt)
+        run, seg = _segments_at(pid, kind, a, b)
+        flags.loc[i, ["time_s", "end_s", "run_id", "segment"]] = [str(float(t)), str(b) if b != a else "", run, seg]
+    after = _row_dict(flags.loc[i])
+    if after == before:
+        return
+    flags.to_csv(_flags_path(pid, kind), index=False)
+    _log(pid, kind, "override" if before["decision"] else "decide", flag_id, before, after)
+
+
+def clear_decision(pid, kind, flag_id) -> None:
+    """Back to undecided; a row you added by hand is deleted instead. Logged, so it can be undone."""
+    kind = _check_kind(kind)
+    flags = read_flags(pid, kind)
+    m = flags["flag_id"] == str(flag_id)
+    if not m.any():
+        raise KeyError(f"No {kind.upper()} flag {flag_id} for {pid}")
+    i = flags.index[m][0]
+    before = _row_dict(flags.loc[i])
+    if before["type"] == MANUAL_TYPE[kind]:
+        flags = flags.drop(index=i)
+        flags.to_csv(_flags_path(pid, kind), index=False)
+        _log(pid, kind, "delete", flag_id, before, None)
+        return
+    if not any(before[c] for c in EDIT_COLS):
+        return
+    flags.loc[i, EDIT_COLS] = ["", "", ""]
+    flags.to_csv(_flags_path(pid, kind), index=False)
+    _log(pid, kind, "clear", flag_id, before, _row_dict(flags.loc[i]))
+
+
+def add_manual_decision(pid, kind, decision, time_s, new_time_s="", notes="") -> int:
+    """Add a decision where nothing was flagged. Returns its flag_id.
+
+    ECG: add_peak (time_s = new peak), remove_peak (time_s = the peak), move_peak (time_s = the
+    peak, new_time_s = where it goes), exclude_span (time_s = start, new_time_s = end or start-end).
+    EDA: exclude_span only.
+    """
+    kind = _check_kind(kind)
+    nt = str(new_time_s).strip()
+    check_decision(kind, decision, nt, manual=True, time_s=time_s)
+    flags = read_flags(pid, kind)
+    ids = pd.to_numeric(flags["flag_id"], errors="coerce")
+    fid = int(ids.max()) + 1 if ids.notna().any() else 0
+    a, b = _manual_extent(decision, time_s, nt)
+    run, seg = _segments_at(pid, kind, a, b)
+    row = {c: "" for c in flags.columns}
+    row.update({"flag_id": str(fid), "type": MANUAL_TYPE[kind], "time_s": str(float(time_s)),
+                "end_s": str(b) if b != a else "", "run_id": run, "segment": seg,
+                "decision": decision, "new_time_s": nt, "notes": str(notes)})
+    flags = pd.concat([flags, pd.DataFrame([row])], ignore_index=True)
+    flags.to_csv(_flags_path(pid, kind), index=False)
+    _log(pid, kind, "add", fid, None, row)
+    return fid
+
+
+def add_eda_exclude_span(pid, start_s: float, end_s: float, notes: str = "") -> None:
+    """Add an EDA region to exclude that has no flag (e.g. a jump the slope rule missed)."""
+    add_manual_decision(pid, "eda", "exclude_span", float(start_s), f"{float(start_s)}-{float(end_s)}", notes)
+
+
+def _checked_path(pid, kind):
+    return review_dir(pid) / f"windows_checked_{_check_kind(kind)}.csv"
+
+
+def _read_checked(pid, kind) -> pd.DataFrame:
+    p = _checked_path(pid, kind)
+    cols = ["run_id", "segment", "start_s", "end_s", "checked_at"]
+    return pd.read_csv(p, keep_default_na=False, dtype=str) if p.exists() else pd.DataFrame(columns=cols)
+
+
+def _win_key(df):
+    return df["run_id"].astype(str) + "|" + df["segment"].astype(str) + "|" + \
+        df["start_s"].map(lambda v: f"{_num(v):.3f}")
+
+
+def _write_checked(pid, kind, win: dict, checked: bool) -> None:
+    tab = _read_checked(pid, kind)
+    key = f"{win['run_id']}|{win['segment']}|{float(win['start_s']):.3f}"
+    tab = tab[_win_key(tab) != key] if len(tab) else tab
+    if checked:
+        tab = pd.concat([tab, pd.DataFrame([{"run_id": str(win["run_id"]), "segment": win["segment"],
+                                             "start_s": f"{float(win['start_s']):.3f}",
+                                             "end_s": f"{float(win['end_s']):.3f}",
+                                             "checked_at": datetime.now().isoformat(timespec="seconds")}])],
+                        ignore_index=True)
+    tab.to_csv(_checked_path(pid, kind), index=False)
+
+
+def set_window_checked(pid, kind, win, checked=True) -> None:
+    """Record that a window has been looked at and needs no change (or take that back)."""
+    kind = _check_kind(kind)
+    win = {k: win[k] for k in ("run_id", "segment", "start_s", "end_s")}
+    win = {k: (float(v) if k in ("start_s", "end_s") else str(v)) for k, v in win.items()}
+    _write_checked(pid, kind, win, checked)
+    _log(pid, kind, "check" if checked else "uncheck", window=win)
+
+
+def _find_row(flags, row: dict):
+    # times can be rounded to the ms when stage 1 is re-run, so match within 2 ms
+    m = (flags["type"] == row["type"]) & ((flags["time_s"].map(_num) - _num(row["time_s"])).abs() <= 0.002)
+    idx = list(flags.index[m])
+    if len(idx) > 1:
+        same = [i for i in idx if flags.at[i, "flag_id"] == row.get("flag_id")]
+        idx = same or idx
+    return idx[0] if idx else None
+
+
+def _describe(e, before, after) -> str:
+    K = e["signal"].upper()
+    if e["action"] in ("check", "uncheck"):
+        w = json.loads(e["window"])
+        return f"{K} window {w['start_s']:.1f}-{w['end_s']:.1f} s ({w['run_id']} {w['segment']}) " \
+               f"{'checked' if e['action'] == 'check' else 'unchecked'}"
+    r = after or before
+    dec = lambda x: (x or {}).get("decision") or "undecided"  # noqa: E731
+    what = {"add": "added", "delete": "deleted", "clear": "cleared"}.get(e["action"], "set")
+    return f"{K} #{e['flag_id']} ({r['type']} at {_num(r['time_s']):.2f} s) {what}: {dec(before)} -> {dec(after)}"
+
+
+def undo_last(pid, kind) -> dict:
+    """Undo the most recent change to this signal's review that has not been undone yet.
+    Call again to go further back. Returns {"message": str, "time_s": float or None}."""
+    kind = _check_kind(kind)
+    log = _read_log(pid)
+    cand = log[(log["signal"] == kind) & (log["action"] != "undo") & (log["undone_at"] == "")]
+    if not len(cand):
+        return {"message": f"Nothing to undo for the {kind.upper()}.", "time_s": None}
+    j = cand.index[-1]
+    e = log.loc[j]
+    before = json.loads(e["before"]) if e["before"] else None
+    after = json.loads(e["after"]) if e["after"] else None
+    t = None
+    if e["action"] in ("check", "uncheck"):
+        win = json.loads(e["window"])
+        _write_checked(pid, kind, win, e["action"] == "uncheck")
+        t = float(win["start_s"])
+    else:
+        flags = read_flags(pid, kind)
+        if after is None:                                    # a deleted row: put it back
+            row = dict(before)
+            if row.get("flag_id") in set(flags["flag_id"]):
+                ids = pd.to_numeric(flags["flag_id"], errors="coerce")
+                row["flag_id"] = str(int(ids.max()) + 1)
+            flags = pd.concat([flags, pd.DataFrame([row]).reindex(columns=flags.columns).fillna("")],
+                              ignore_index=True)
+        else:
+            i = _find_row(flags, after)
+            if i is None:
+                raise RuntimeError(f"Can't undo {_describe(e, before, after)}: that row is no longer in "
+                                   f"flags_{kind}.csv (was stage 1 re-run?).")
+            if before is None:                               # an added row: remove it
+                flags = flags.drop(index=i)
+            else:
+                for c, v in before.items():
+                    if c in flags.columns and c != "flag_id":
+                        flags.at[i, c] = v
+        flags.to_csv(_flags_path(pid, kind), index=False)
+        t = _num((before or after)["time_s"])
+    msg = "Undone: " + _describe(e, before, after)
+    log.loc[j, "undone_at"] = datetime.now().isoformat(timespec="seconds")
+    log.to_csv(review_dir(pid) / "decision_log.csv", index=False)
+    _log(pid, kind, "undo", e["flag_id"], after, before, json.loads(e["window"]) if e["window"] else None)
+    return {"message": msg, "time_s": t}
+
+
+def decision_history(pid, kind=None) -> pd.DataFrame:
+    """Every change made in the review, oldest first (undone ones have undone_at set)."""
+    log = _read_log(pid)
+    if kind is not None:
+        log = log[log["signal"] == _check_kind(kind)]
+    get = lambda s, c: s.map(lambda x: json.loads(x).get(c, "") if x else "")  # noqa: E731
+    out = log[["logged_at", "signal", "action", "flag_id"]].copy()
+    out["type"] = get(log["after"], "type").where(get(log["after"], "type") != "", get(log["before"], "type"))
+    out["time_s"] = get(log["after"], "time_s").where(get(log["after"], "time_s") != "", get(log["before"], "time_s"))
+    out["decision_before"] = get(log["before"], "decision")
+    out["decision_after"] = get(log["after"], "decision")
+    out["undone_at"] = log["undone_at"]
+    return out.reset_index(drop=True)
+
+
+# --------------------------------------------------------------------------
+# Review windows
+# --------------------------------------------------------------------------
+def review_windows(pid, kind, flags=None) -> pd.DataFrame:
+    """Each analysis segment cut into equal windows of about REVIEW_WINDOW_S[kind] seconds.
+
+    n_flags   flags found by stage 1 in the window;  n_todo  of those still undecided
+    n_edits   decisions you added by hand;  checked  marked as looked at ("All windows" mode)
+    status    "to do" = an undecided flag, or no flag/edit and not checked yet
+    """
+    kind = _check_kind(kind)
+    segs = pd.read_csv(participant_dir(pid) / "segments.csv", dtype={"run_id": str})
+    if kind == "eda":
+        segs = segs[segs["segment"].isin(EDA_SEGMENTS)]
+    w = float(C.REVIEW_WINDOW_S[kind])
+    rows = []
+    for s in segs.itertuples():
+        a, b = _num(s.start_s), _num(s.end_s)
+        if not (np.isfinite(a) and np.isfinite(b)) or b <= a:
+            continue
+        edges = np.linspace(a, b, max(1, int(round((b - a) / w))) + 1)
+        for k in range(len(edges) - 1):
+            rows.append({"run_id": str(s.run_id), "segment": s.segment, "start_s": float(edges[k]),
+                         "end_s": float(edges[k + 1]), "last": k == len(edges) - 2})
+    win = pd.DataFrame(rows, columns=["run_id", "segment", "start_s", "end_s", "last"])
+    win = win.sort_values(["start_s", "end_s"], kind="stable").reset_index(drop=True)
+    if flags is None:
+        flags = read_flags(pid, kind) if _flags_path(pid, kind).exists() else pd.DataFrame(
+            columns=["flag_id", "type", "time_s", "end_s"] + EDIT_COLS)
+    t0 = flags["time_s"].map(_num).to_numpy(float)
+    t1 = flags["end_s"].map(_num).to_numpy(float)
+    t1 = np.where(np.isfinite(t1), t1, t0)
+    manual = (flags["type"] == MANUAL_TYPE[kind]).to_numpy()
+    todo = (flags["decision"].astype(str).str.strip() == "").to_numpy()
+    ids = flags["flag_id"].astype(str).to_numpy()
+    n_flags, n_todo, n_edits, flag_ids = [], [], [], []
+    for r in win.itertuples():
+        inw = ((t0 < r.end_s) | (r.last & (t0 <= r.end_s))) & (t1 >= r.start_s)
+        n_flags.append(int((inw & ~manual).sum()))
+        n_todo.append(int((inw & ~manual & todo).sum()))
+        n_edits.append(int((inw & manual).sum()))
+        flag_ids.append(list(ids[inw]))
+    win["n_flags"], win["n_todo"], win["n_edits"], win["flag_ids"] = n_flags, n_todo, n_edits, flag_ids
+    checked = set(_win_key(_read_checked(pid, kind)))
+    win["checked"] = _win_key(win).isin(checked).to_numpy() if len(win) else []
+    done = (win["n_todo"] == 0) & ((win["n_flags"] > 0) | (win["n_edits"] > 0) | win["checked"])
+    win["status"] = np.where(done, "done", "to do")
+    win.insert(0, "window", np.arange(1, len(win) + 1))
+    return win.drop(columns="last")
 
 
 # --------------------------------------------------------------------------
 # Notebook reviewer (adapted from inspo/01_verify_inputs.ipynb)
 # --------------------------------------------------------------------------
-class ReviewApp:
-    """Interactive reviewer for one participant. Use in Jupyter:
+_COLOR = {"ecg": "#b22222", "eda": "#1f7a7a"}
 
-        app = ReviewApp("ACHI_2026_003"); app.show()
+
+def _field_hints(kind, dec, manual):
+    """(time box label, new-time box label or None when that box is not used)."""
+    if manual:
+        return {("ecg", "add_peak"): ("new peak at (s)", None),
+                ("ecg", "remove_peak"): ("peak at (s)", None),
+                ("ecg", "move_peak"): ("peak now at (s)", "move to (s)"),
+                ("ecg", "exclude_span"): ("span start (s)", "span end (s)"),
+                ("eda", "exclude_span"): ("span start (s)", "span end (s)")}.get((kind, dec), ("time (s)", None))
+    return {"add_peak": ("flag time (s)", "new peak at (s), blank = flag time"),
+            "move_peak": ("flag time (s)", "move to (s), required"),
+            "exclude_span": ("flag time (s)", "end (s) or start-end, blank = the flag's own span")
+            }.get(dec, ("flag time (s)", None))
+
+
+class ReviewApp:
+    """Window-by-window reviewer for one participant. Use in Jupyter:
+
+        app = ReviewApp("ACHI_2026_003")
+        app.show("ecg")               # flagged windows first
+        app.show("ecg", mode="all")   # every window, to check unflagged signal too
+        app.show("eda")
+
+    Other helpers: app.decisions("ecg"), app.history("ecg"), app.undo("ecg"),
+    app.windows("ecg"), app.segment_table(), app.set_segment_decision(...).
     """
 
-    def __init__(self, pid, padding_s=4.0):
+    def __init__(self, pid, padding_s=None):
         from .io_utils import participant_dir as pdir
         self.pid = pid
         self.dir = pdir(pid)
-        self.padding_s = padding_s
+        self.context = dict(C.REVIEW_CONTEXT_S)
+        if padding_s is not None:                     # old argument: context for both signals
+            self.context = {"ecg": padding_s, "eda": padding_s}
         self.signals = signals_recorded(pid)
         if self.signals["ecg"]:
             arr = np.load(self.dir / "ecg_arrays.npz")
@@ -403,118 +820,434 @@ class ReviewApp:
             e = np.load(self.dir / "eda_arrays.npz")
             self.eda_t, self.eda_raw, self.eda_clean, self.scl = e["time_s"], e["eda_raw"], e["eda_clean"], e["scl"]
         self.rdir = review_dir(pid)
-        self.tables = {k: pd.read_csv(self.rdir / f"flags_{k}.csv", keep_default_na=False)
-                       for k in ("ecg", "eda") if self.signals[k]}
-        self.segdec = pd.read_csv(self.rdir / "segment_decisions.csv", keep_default_na=False)
 
-    def plot_flag(self, kind, i):
+    # ---- tables -------------------------------------------------------------
+    def flags(self, kind) -> pd.DataFrame:
+        return read_flags(self.pid, kind)
+
+    def windows(self, kind, mode="all") -> pd.DataFrame:
+        win = review_windows(self.pid, kind)
+        return win[win["n_flags"] > 0].reset_index(drop=True) if mode == "flagged" else win
+
+    def decisions(self, kind) -> pd.DataFrame:
+        """Every row of the sheet with a decision (flags and your own edits)."""
+        f = self.flags(kind)
+        return f[f["decision"].str.strip() != ""].reset_index(drop=True)
+
+    def history(self, kind=None) -> pd.DataFrame:
+        return decision_history(self.pid, kind)
+
+    def undo(self, kind) -> None:
+        print(undo_last(self.pid, kind)["message"])
+
+    @property
+    def tables(self) -> dict:
+        return {k: self.flags(k) for k in ("ecg", "eda") if self.signals[k] and _flags_path(self.pid, k).exists()}
+
+    # ---- plots ----------------------------------------------------------------
+    def plot_window(self, kind, win, selected=None, title=""):
         import matplotlib.pyplot as plt
-        f = self.tables[kind].iloc[i]
-        t0 = float(f["time_s"])
-        t1 = float(f["end_s"]) if str(f["end_s"]) not in ("", "nan") else t0
-        a, b = max(0, t0 - self.padding_s), t1 + self.padding_s
+        kind = _check_kind(kind)
+        flags = self.flags(kind)
+        ws, we = float(win["start_s"]), float(win["end_s"])
+        ctx = self.context[kind]
+        a, b = max(0.0, ws - ctx), we + ctx
+        t0 = flags["time_s"].map(_num)
+        t1 = flags["end_s"].map(_num).fillna(t0)
+        near = flags[(t0 <= b) & (t1 >= a)]
+
         if kind == "ecg":
+            fl = flags[flags["type"] == "flatline"]
+            base = pd.DataFrame({"start_s": fl["time_s"].map(_num), "end_s": fl["end_s"].map(_num)})
+            try:
+                final, bad = apply_ecg_decisions(self.peaks, flags, self.fs, base, quiet=True)
+            except ValueError as err:
+                print("Could not preview the decisions:", err)
+                final, bad = np.sort(self.peaks), base
             sa, sb = int(a * self.fs), min(len(self.ecg_raw), int(b * self.fs))
             t = np.arange(sa, sb) / self.fs
-            pk = self.peaks[(self.peaks >= sa) & (self.peaks < sb)]
             fig, ax = plt.subplots(2, 1, figsize=(15, 6), sharex=True)
             ax[0].plot(t, self.ecg_raw[sa:sb], lw=0.8, color="steelblue")
             ax[0].set_ylabel("Raw ECG")
             ax[1].plot(t, self.ecg_clean[sa:sb], lw=0.8, color="black")
-            ax[1].scatter(pk / self.fs, self.ecg_clean[pk], color="red", s=25, zorder=3, label="peaks (auto-corrected)")
-            for x in ax:
-                x.axvspan(t0 - 0.02, t1 + 0.02, color="orange", alpha=0.25)
+            inr = lambda p: p[(p >= sa) & (p < sb)]  # noqa: E731
+            auto, fin = inr(np.asarray(self.peaks, int)), inr(np.asarray(final, int))
+            kept, added, removed = np.intersect1d(auto, fin), np.setdiff1d(fin, auto), np.setdiff1d(auto, fin)
+            ax[1].scatter(kept / self.fs, self.ecg_clean[kept], color="red", s=25, zorder=3, label="R-peaks")
+            if len(added):
+                ax[1].scatter(added / self.fs, self.ecg_clean[added], marker="^", color="limegreen", s=80,
+                              edgecolor="black", zorder=4, label="added / moved by your decision")
+            if len(removed):
+                ax[1].scatter(removed / self.fs, self.ecg_clean[removed], marker="x", color="black", s=70,
+                              zorder=4, label="removed by your decision")
+            for p, r in zip(fin[1:], np.diff(fin) / self.fs * 1000):
+                ax[1].annotate(f"{r:.0f}", (p / self.fs, 1), xycoords=("data", "axes fraction"),
+                               fontsize=7, ha="right", va="top")
+            for _, s in bad.iterrows():
+                if s["end_s"] >= a and s["start_s"] <= b:
+                    for x in ax:
+                        x.axvspan(s["start_s"], s["end_s"], color="grey", alpha=0.35, hatch="//",
+                                  label="excluded (signal loss / exclude_span)")
             ax[1].set_ylabel("Clean ECG")
-            rr = np.diff(pk) / self.fs * 1000
-            for p, r in zip(pk[1:], rr):
-                ax[1].annotate(f"{r:.0f}", (p / self.fs, ax[1].get_ylim()[1]), fontsize=7, ha="right", va="top")
-            ax[1].legend(loc="lower right")
+            label_ax, axes = ax[0], ax
         else:
-            m = (self.eda_t >= a - 20) & (self.eda_t <= b + 20)
-            fig, ax = plt.subplots(1, 1, figsize=(15, 4))
-            ax.plot(self.eda_t[m], self.eda_raw[m], lw=0.8, alpha=0.6, label="raw")
-            ax.plot(self.eda_t[m], self.eda_clean[m], lw=1, color="black", label="1 Hz low-pass")
-            ax.plot(self.eda_t[m], self.scl[m], lw=1, color="green", label="SCL")
-            ax.axvspan(t0, t1, color="orange", alpha=0.25, label="flagged")
-            ax.set_ylabel("µS")
-            ax.legend()
-        fig.suptitle(f"{self.pid} | {kind.upper()} flag {i + 1}/{len(self.tables[kind])} | {f['type']} | "
-                     f"run {f['run_id']} {f['segment']} | t = {t0:.3f} s")
+            m = (self.eda_t >= a) & (self.eda_t <= b)
+            fig, label_ax = plt.subplots(1, 1, figsize=(15, 4))
+            axes = [label_ax]
+            label_ax.plot(self.eda_t[m], self.eda_raw[m], lw=0.8, alpha=0.6, label="raw")
+            label_ax.plot(self.eda_t[m], self.eda_clean[m], lw=1, color="black", label="1 Hz low-pass")
+            label_ax.plot(self.eda_t[m], self.scl[m], lw=1, color="green", label="SCL")
+            label_ax.set_ylabel("µS")
+
+        # flags and your own edits, coloured by their decision
+        placed = []                                    # label x positions, to stagger close labels
+        for _, f in near.sort_values("time_s", key=lambda c: c.map(_num)).iterrows():
+            f0 = _num(f["time_s"])
+            f1 = _num(f["end_s"]) if np.isfinite(_num(f["end_s"])) else f0
+            dec = f["decision"].strip()
+            if kind == "eda" and dec == "exclude_span":
+                f0, f1 = exclude_span_range(f)
+            style = {"": ("orange", 0.35, "flag: to do"),
+                     "not_artifact": ("limegreen", 0.2, "kept: not an artefact"),
+                     "exclude_span": ("grey", 0.35, "excluded by you")}.get(
+                dec, ("tab:blue", 0.18, "removed: artefact (accept)" if kind == "eda" else "flag: decided"))
+            if kind == "ecg" and dec == "exclude_span":
+                style = ("tab:blue", 0.18, "flag: decided")   # the grey span is drawn above
+            pad = 0.03 if kind == "ecg" else 0.3
+            for x in axes:
+                x.axvspan(f0 - pad, f1 + pad, color=style[0], alpha=style[1], label=style[2],
+                          ec="black" if f["flag_id"] == selected else None,
+                          lw=2 if f["flag_id"] == selected else 0)
+            mark = "your edit" if f["type"] == MANUAL_TYPE[kind] else f["type"]
+            x0 = max(f0, a)
+            level = sum(abs(x0 - x) < 0.18 * (b - a) for x in placed[-3:])
+            placed.append(x0)
+            label_ax.text(x0, 1.01 + 0.09 * level, f"#{f['flag_id']} {mark}: {dec or 'TO DO'}",
+                          transform=label_ax.get_xaxis_transform(), fontsize=8, va="bottom",
+                          fontweight="bold" if f["flag_id"] == selected else "normal",
+                          color="darkorange" if not dec else "black")
+        for x in axes:
+            x.axvline(ws, ls="--", color="grey", lw=1)
+            x.axvline(we, ls="--", color="grey", lw=1)
+            x.axvspan(a, ws, color="grey", alpha=0.07)
+            x.axvspan(we, b, color="grey", alpha=0.07)
+            x.set_xlim(a, b)
+        h, lab = axes[-1].get_legend_handles_labels()
+        h0, lab0 = label_ax.get_legend_handles_labels()
+        uniq = dict(zip(lab0 + lab, h0 + h))
+        axes[-1].legend(uniq.values(), uniq.keys(), loc="lower right", fontsize=8)
+        fig.suptitle(title or f"{self.pid} | {kind.upper()} | run {win['run_id']} {win['segment']} | "
+                     f"{ws:.1f}-{we:.1f} s   (shaded edges = context outside the window)", y=1.1)
         plt.xlabel("Time (s)")
         plt.tight_layout()
         plt.show()
 
-    def show(self, kind="ecg"):
+    def plot_flag(self, kind, i):
+        """Plot the window that holds row i of the flag sheet."""
+        f = self.flags(kind).iloc[i]
+        win = review_windows(self.pid, kind)
+        hit = win[win["flag_ids"].map(lambda ids: f["flag_id"] in ids)]
+        if not len(hit):
+            print(f"Flag {f['flag_id']} is outside every review window.")
+            return
+        self.plot_window(kind, hit.iloc[0], selected=f["flag_id"])
+
+    # ---- the widget -------------------------------------------------------------
+    def show(self, kind="ecg", mode="flagged"):
         import ipywidgets as w
         from IPython.display import display, clear_output
-        if kind not in self.tables:
-            print(f"No {kind.upper()} recorded for {self.pid}.")
+        kind = _check_kind(kind)
+        K = kind.upper()
+        if not self.signals.get(kind) or not _flags_path(self.pid, kind).exists():
+            print(f"No {K} recorded for {self.pid}.")
             return
-        tab = self.tables[kind]
-        if len(tab) == 0:
-            print(f"No {kind.upper()} flags for {self.pid}.")
-            return
-        opts = ECG_DECISIONS if kind == "ecg" else EDA_DECISIONS
-        slider = w.IntSlider(0, 0, len(tab) - 1, description="Flag", continuous_update=False)
-        dec = w.Dropdown(options=opts, description="Decision")
-        new_t = w.Text(description="new time s", placeholder="add/move: peak time | exclude_span: end, or start-end")
-        notes = w.Text(description="Notes")
-        save = w.Button(description="Save & next", button_style="success")
-        prev, nxt = w.Button(description="Previous"), w.Button(description="Next")
-        out, status = w.Output(), w.Output()
+        color = _COLOR[kind]
+        all_decs = [d for d in (ECG_DECISIONS if kind == "ecg" else EDA_DECISIONS) if d]
+        help_items = "".join(f"<li><code>{d}</code>: {DECISION_HELP[kind][d]}</li>" for d in all_decs)
+        header = w.HTML(
+            f"<div style='border-left:8px solid {color};padding:6px 12px;background:#f6f6f6'>"
+            f"<span style='color:{color};font-size:16px;font-weight:bold'>{K} review</span> "
+            f"&nbsp;{SIGNAL_NAME[kind]}<br><span style='font-size:12px'>Decisions made in this panel only "
+            f"change the {K}. {K} decisions:</span><ul style='margin:2px 0;font-size:12px'>{help_items}</ul>"
+            f"<span style='font-size:12px'>Where nothing is flagged you can add: "
+            f"{', '.join(MANUAL_DECISIONS[kind])} (choose <i>New {K} edit here</i>).</span></div>")
+        wide, lab = w.Layout(width="820px"), {"description_width": "150px"}
+        mode_w = w.ToggleButtons(options=[("Flagged windows", "flagged"), ("All windows", "all")],
+                                 value=mode, description="Show", style={"description_width": "50px"})
+        slider = w.IntSlider(min=1, max=1, value=1, description="Window", continuous_update=False,
+                             layout=w.Layout(width="500px"))
+        prev_b, next_b = w.Button(description="◀ Previous"), w.Button(description="Next ▶")
+        todo_b = w.Button(description="Next to do ▶▶", tooltip="next window with an undecided flag "
+                                                                "(or, in All windows mode, not checked yet)")
+        progress, info, table = w.HTML(), w.HTML(), w.HTML()
+        plot_out, status = w.Output(), w.Output()
+        target = w.Dropdown(description="Edit", layout=wide, style=lab)
+        dec_w = w.Dropdown(description=f"{K} decision", layout=wide, style=lab)
+        time_w = w.Text(description="time (s)", layout=wide, style=lab)
+        new_w = w.Text(description="new time (s)", layout=wide, style=lab)
+        notes_w = w.Text(description="Notes", layout=wide, style=lab)
+        save_b = w.Button(description="Save decision", button_style="success", icon="check")
+        clear_b = w.Button(description="Clear this decision", button_style="warning",
+                           tooltip="back to undecided (a row you added is deleted)")
+        check_b = w.Button(description="Mark window checked", icon="eye")
+        undo_b = w.Button(description=f"Undo last {K} change", button_style="danger", icon="undo",
+                          tooltip="go back one change; press again to go further back")
+        st = {"wins": None, "busy": False, "flags": None}
+        NEW = "__new__"
 
-        def refresh(_=None):
-            r = tab.iloc[slider.value]
-            dec.value = r["decision"] if r["decision"] in opts else ""
-            new_t.value = str(r.get("new_time_s", ""))
-            notes.value = str(r["notes"])
-            with out:
-                clear_output(wait=True)
-                self.plot_flag(kind, slider.value)
+        def cur_win():
+            wins = st["wins"]
+            return None if wins is None or not len(wins) else wins.iloc[slider.value - 1]
 
-        def do_save(_=None):
-            i = slider.value
+        def is_manual(sel):
+            if sel == NEW:
+                return True
+            f = st["flags"]
+            r = f[f["flag_id"] == sel]
+            return len(r) and r.iloc[0]["type"] == MANUAL_TYPE[kind]
+
+        def set_hints(*_):
+            sel = target.value
+            t_lab, n_lab = _field_hints(kind, dec_w.value, is_manual(sel))
+            time_w.description = t_lab
+            time_w.disabled = not is_manual(sel)
+            new_w.disabled = n_lab is None
+            new_w.description = "new time (s)" if n_lab is None else n_lab.split(",")[0]
+            new_w.placeholder = "" if n_lab is None else n_lab
+            if n_lab is None:
+                new_w.value = ""
+
+        def fill_form(*_):
+            if st["busy"]:
+                return
+            st["busy"] = True
+            sel = target.value
+            manual = is_manual(sel)
+            opts = MANUAL_DECISIONS[kind] if manual else all_decs
+            dec_w.options = [("— choose —", "")] + [(f"{d}  ({DECISION_HELP[kind][d]})", d) for d in opts]
+            if sel == NEW or sel is None:
+                dec_w.value, time_w.value, new_w.value, notes_w.value = "", "", "", ""
+            else:
+                r = st["flags"][st["flags"]["flag_id"] == sel].iloc[0]
+                dec_w.value = r["decision"] if r["decision"] in opts else ""
+                time_w.value, new_w.value, notes_w.value = r["time_s"], r["new_time_s"], r["notes"]
+            clear_b.disabled = sel == NEW
+            st["busy"] = False
+            set_hints()
+
+        def redraw(select=None, replot=True):
+            st["busy"] = True
+            st["flags"] = flags = self.flags(kind)
+            allw = review_windows(self.pid, kind, flags)
+            wins = allw[allw["n_flags"] > 0].reset_index(drop=True) if mode_w.value == "flagged" else allw
+            st["wins"] = wins
+            auto = flags[flags["type"] != MANUAL_TYPE[kind]]
+            n_dec = int((auto["decision"].str.strip() != "").sum())
+            fl = allw[allw["n_flags"] > 0]
+            progress.value = (
+                f"<b style='color:{color}'>{K} progress</b>: flags decided {n_dec}/{len(auto)} &nbsp;·&nbsp; "
+                f"flagged windows done {int((fl['status'] == 'done').sum())}/{len(fl)} &nbsp;·&nbsp; "
+                f"all windows done {int((allw['status'] == 'done').sum())}/{len(allw)}"
+                f" &nbsp;·&nbsp; your own edits: {int((flags['type'] == MANUAL_TYPE[kind]).sum())}")
+            slider.max = max(len(wins), 1)
+            slider.value = min(slider.value, slider.max)
+            st["busy"] = False
+            win = cur_win()
+            if win is None:
+                info.value = (f"<b>No flagged {K} windows.</b> Switch to <i>All windows</i> to look through "
+                              f"the whole signal.")
+                table.value, target.options = "", []
+                with plot_out:
+                    clear_output()
+                return
+            mode_txt = "flagged windows" if mode_w.value == "flagged" else "all windows"
+            state = ("<span style='color:darkorange'><b>to do</b></span>" if win["status"] == "to do"
+                     else "<span style='color:green'><b>done</b></span>")
+            info.value = (f"<b>Window {slider.value} of {len(wins)}</b> ({mode_txt}) &nbsp;·&nbsp; run "
+                          f"{win['run_id']} {win['segment']} &nbsp;·&nbsp; {win['start_s']:.1f}-{win['end_s']:.1f} s"
+                          f" &nbsp;·&nbsp; flags: {win['n_flags']} ({win['n_todo']} to do) &nbsp;·&nbsp; "
+                          f"your edits: {win['n_edits']} &nbsp;·&nbsp; {'checked ✓' if win['checked'] else 'not checked'}"
+                          f" &nbsp;·&nbsp; {state}")
+            check_b.description = "Unmark window checked" if win["checked"] else "Mark window checked"
+            rows = flags[flags["flag_id"].isin(win["flag_ids"])]
+            if len(rows):
+                show_t = rows[["flag_id", "type", "time_s", "end_s", "decision", "new_time_s", "notes"]].copy()
+                show_t["decision"] = show_t["decision"].replace("", "TO DO")
+                table.value = (f"<b>Decisions in this window ({K})</b>" +
+                               show_t.to_html(index=False, border=0, classes="table"))
+            else:
+                table.value = f"<i>Nothing flagged in this window. If the {K} looks fine, mark it checked; " \
+                              f"otherwise add a New {K} edit.</i>"
+            opts = [(f"#{r.flag_id}  {'your edit' if r.type == MANUAL_TYPE[kind] else r.type} at "
+                     f"{_num(r.time_s):.2f} s   [{r.decision or 'TO DO'}]", r.flag_id) for r in rows.itertuples()]
+            opts.append((f"➕ New {K} edit here (where nothing is flagged)", NEW))
+            st["busy"] = True
+            target.options = opts
+            ids = [v for _, v in opts]
+            if select not in ids:
+                todo = [r.flag_id for r in rows.itertuples() if not r.decision and r.type != MANUAL_TYPE[kind]]
+                select = todo[0] if todo else ids[0]
+            target.value = select
+            st["busy"] = False
+            fill_form()
+            if replot:
+                with plot_out:
+                    clear_output(wait=True)
+                    self.plot_window(kind, win, selected=target.value)
+
+        def go_to_time(t):
+            wins = st["wins"]
+            if t is None or wins is None or not len(wins):
+                return
+            hit = np.flatnonzero((wins["start_s"] <= t + 1e-6).to_numpy() & (wins["end_s"] >= t - 1e-6).to_numpy())
+            if len(hit):
+                st["busy"] = True
+                slider.value = int(hit[0]) + 1
+                st["busy"] = False
+
+        def on_slider(_):
+            if not st["busy"]:
+                with status:
+                    clear_output()
+                redraw()
+
+        def on_mode(_):
+            win = cur_win()
+            st["busy"] = True
+            slider.value = 1
+            st["busy"] = False
+            redraw(replot=False)
+            if win is not None:
+                go_to_time(float(win["start_s"]))
+            redraw()
+
+        def on_target(_):
+            if st["busy"]:
+                return
+            fill_form()
+            win = cur_win()
+            if win is not None:
+                with plot_out:
+                    clear_output(wait=True)
+                    self.plot_window(kind, win, selected=target.value)
+
+        def do_save(_):
+            sel = target.value
             with status:
                 clear_output()
-                if dec.value == "":
-                    print("Choose a decision first.")
+                try:
+                    if sel == NEW:
+                        fid = add_manual_decision(self.pid, kind, dec_w.value, time_w.value, new_w.value,
+                                                  notes_w.value)
+                        print(f"Added your {K} edit #{fid}: {dec_w.value}")
+                        sel = str(fid)
+                    else:
+                        before = st["flags"][st["flags"]["flag_id"] == sel].iloc[0]["decision"]
+                        save_decision(self.pid, kind, sel, dec_w.value, new_w.value, notes_w.value,
+                                      time_s=time_w.value)
+                        verb = f"overrode '{before}' with" if before and before != dec_w.value else "saved"
+                        print(f"{K} #{sel}: {verb} '{dec_w.value}'")
+                except (ValueError, KeyError) as err:
+                    print("Not saved:", err)
                     return
-                tab.loc[i, "decision"] = dec.value
-                tab.loc[i, "new_time_s"] = new_t.value
-                tab.loc[i, "notes"] = notes.value
-                tab.to_csv(self.rdir / f"flags_{kind}.csv", index=False)
-                done = (tab["decision"].astype(str) != "").sum()
-                print(f"Saved flag {i + 1}: {dec.value}   ({done}/{len(tab)} reviewed)")
-            if i < slider.max:
-                slider.value += 1
+            # move on to the next undecided flag in this window, if any
+            redraw(select=None if sel != NEW and not is_manual(sel) else sel)
+            win = cur_win()
+            if win is not None and win["status"] == "done":
+                with status:
+                    print("This window is done. Press 'Next to do ▶▶' to continue.")
 
-        slider.observe(refresh, names="value")
-        save.on_click(do_save)
-        prev.on_click(lambda _: setattr(slider, "value", max(0, slider.value - 1)))
-        nxt.on_click(lambda _: setattr(slider, "value", min(slider.max, slider.value + 1)))
-        items = [slider, out, dec, new_t, notes, w.HBox([prev, save, nxt]), status]
-        display(w.VBox(items))
-        refresh()
+        def do_clear(_):
+            sel = target.value
+            if sel in (None, NEW):
+                return
+            with status:
+                clear_output()
+                manual = is_manual(sel)
+                clear_decision(self.pid, kind, sel)
+                print(f"{K} #{sel}: {'your edit deleted' if manual else 'decision cleared (undecided again)'}")
+            redraw()
 
+        def do_check(_):
+            win = cur_win()
+            if win is None:
+                return
+            set_window_checked(self.pid, kind, win, not win["checked"])
+            with status:
+                clear_output()
+                print(f"{K} window {win['start_s']:.1f}-{win['end_s']:.1f} s "
+                      f"{'unmarked' if win['checked'] else 'marked as checked'}.")
+            redraw(select=target.value, replot=False)
+
+        def do_undo(_):
+            with status:
+                clear_output()
+                try:
+                    res = undo_last(self.pid, kind)
+                except RuntimeError as err:
+                    print(err)
+                    return
+                print(res["message"])
+            redraw(replot=False)
+            go_to_time(res["time_s"])
+            redraw()
+
+        def step(d):
+            slider.value = min(slider.max, max(1, slider.value + d))
+
+        def next_todo(_):
+            wins = st["wins"]
+            if wins is None or not len(wins):
+                return
+            todo = np.flatnonzero((wins["status"] == "to do").to_numpy()) + 1
+            if not len(todo):
+                with status:
+                    clear_output()
+                    print(f"No {K} windows left to do in this mode.")
+                return
+            later = todo[todo > slider.value]
+            slider.value = int(later[0] if len(later) else todo[0])
+
+        slider.observe(on_slider, names="value")
+        mode_w.observe(on_mode, names="value")
+        target.observe(on_target, names="value")
+        dec_w.observe(set_hints, names="value")
+        save_b.on_click(do_save)
+        clear_b.on_click(do_clear)
+        check_b.on_click(do_check)
+        undo_b.on_click(do_undo)
+        prev_b.on_click(lambda _: step(-1))
+        next_b.on_click(lambda _: step(1))
+        todo_b.on_click(next_todo)
+
+        display(w.VBox([header, mode_w, progress, w.HBox([slider, prev_b, next_b, todo_b]), info, plot_out,
+                        table, target, dec_w, time_w, new_w, notes_w,
+                        w.HBox([save_b, clear_b, check_b, undo_b]), status]))
+        redraw()
+
+    # ---- other helpers -----------------------------------------------------------
     def add_eda_exclude_span(self, start_s, end_s, notes=""):
         """Exclude an EDA region that has no flag (e.g. a jump the slope rule missed)."""
         add_eda_exclude_span(self.pid, start_s, end_s, notes)
-        self.tables["eda"] = pd.read_csv(self.rdir / "flags_eda.csv", keep_default_na=False)
 
     def accept_all_remaining(self, kind):
-        """Mark every un-reviewed flag as 'accept' (use only after scanning them)."""
-        tab = self.tables[kind]
-        tab.loc[tab["decision"].astype(str) == "", "decision"] = "accept"
-        tab.to_csv(self.rdir / f"flags_{kind}.csv", index=False)
+        """Mark every undecided flag as 'accept' (use only after scanning them). Each is logged."""
+        f = self.flags(kind)
+        for fid in f.loc[f["decision"].str.strip() == "", "flag_id"]:
+            save_decision(self.pid, kind, fid, "accept", notes="accepted in bulk")
 
     def segment_table(self):
-        return self.segdec
+        return pd.read_csv(self.rdir / "segment_decisions.csv", keep_default_na=False)
 
     def set_segment_decision(self, run_id, segment, signal, decision, reason):
         """signal: 'ecg' or 'eda'; decision: 'keep' or 'exclude'."""
-        m = (self.segdec["run_id"].astype(str) == str(run_id)) & (self.segdec["segment"] == segment)
+        signal = _check_kind(signal)
+        if decision not in ("keep", "exclude", ""):
+            raise ValueError("segment decision must be 'keep' or 'exclude'")
+        segdec = self.segment_table()
+        m = (segdec["run_id"].astype(str) == str(run_id)) & (segdec["segment"] == segment)
         if not m.any():
             raise KeyError(f"No segment {run_id}/{segment}")
-        self.segdec.loc[m, f"{signal}_decision"] = decision
-        self.segdec.loc[m, "reason"] = reason
-        self.segdec.to_csv(self.rdir / "segment_decisions.csv", index=False)
+        segdec.loc[m, f"{signal}_decision"] = decision
+        segdec.loc[m, "reason"] = reason
+        segdec.to_csv(self.rdir / "segment_decisions.csv", index=False)

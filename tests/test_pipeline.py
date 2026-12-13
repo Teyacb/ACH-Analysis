@@ -358,6 +358,74 @@ def test_manual_peak_removal(synth):
     assert after["rmssd_baseline"].iloc[0] != base["rmssd_baseline"].iloc[0]
 
 
+def test_window_review_override_undo_and_manual_edits(synth):
+    import shutil
+    pid = "ACHI_2026_901"
+    d = review.review_dir(pid)
+    backup = synth / "review_backup_901"
+    shutil.copytree(d, backup)
+    try:
+        for f in d.glob("decision_log.csv"):
+            f.unlink()
+        wins = review.review_windows(pid, "ecg")
+        assert ((wins["end_s"] - wins["start_s"]).between(5, 15)).all()          # ~10 s windows
+        flags = review.read_flags(pid, "ecg")
+        auto = flags[flags["type"] != review.MANUAL_ECG_EDIT]
+        assert set(auto["flag_id"]) <= set(sum(wins["flag_ids"], []))          # every flag is reachable
+        dec = lambda fid: review.read_flags(pid, "ecg").set_index("flag_id").at[fid, "decision"]  # noqa: E731
+
+        fid = auto["flag_id"].iloc[0]
+        review.clear_decision(pid, "ecg", fid)                                   # start undecided
+        (d / "decision_log.csv").unlink(missing_ok=True)                         # ... with an empty log
+        review.save_decision(pid, "ecg", fid, "accept")
+        review.save_decision(pid, "ecg", fid, "remove_peak", notes="spike")      # override
+        assert dec(fid) == "remove_peak"
+        with pytest.raises(ValueError, match="EDA decision"):
+            review.save_decision(pid, "ecg", fid, "not_artifact")
+        with pytest.raises(ValueError, match="move_peak needs"):
+            review.save_decision(pid, "ecg", fid, "move_peak")
+
+        # an edit and a check in a window where nothing was flagged
+        free = wins[wins["n_flags"] == 0].iloc[0]
+        t = (free["start_s"] + free["end_s"]) / 2
+        mid = review.add_manual_decision(pid, "ecg", "exclude_span", t, t + 1, "noise")
+        with pytest.raises(ValueError):
+            review.add_manual_decision(pid, "ecg", "accept", t)
+        review.set_window_checked(pid, "ecg", free)
+        row = review.review_windows(pid, "ecg").set_index("start_s").loc[free["start_s"]]
+        assert row["checked"] and row["n_edits"] == 1 and row["status"] == "done"
+
+        # a hand-added ECG row survives re-running stage 1
+        pipeline.preprocess(pid)
+        assert (review.read_flags(pid, "ecg")["type"] == review.MANUAL_ECG_EDIT).sum() == 1
+        fid = review.read_flags(pid, "ecg").query("type != @review.MANUAL_ECG_EDIT").iloc[0]["flag_id"]
+        assert dec(fid) == "remove_peak"                                         # decisions kept too
+
+        # undo goes back one change at a time: check, add, override, decide
+        assert "checked" in review.undo_last(pid, "ecg")["message"]
+        assert not review.review_windows(pid, "ecg").set_index("start_s").loc[free["start_s"], "checked"]
+        review.undo_last(pid, "ecg")
+        assert (review.read_flags(pid, "ecg")["type"] == review.MANUAL_ECG_EDIT).sum() == 0
+        review.undo_last(pid, "ecg")
+        assert dec(fid) == "accept"
+        review.undo_last(pid, "ecg")
+        assert dec(fid) == ""
+        assert review.undo_last(pid, "ecg")["message"].startswith("Nothing to undo")
+        hist = review.decision_history(pid, "ecg")
+        assert (hist["action"] == "undo").sum() == 4 and (hist["undone_at"] != "").sum() == 4
+
+        # EDA panel only takes EDA decisions; a deleted hand-added span comes back with undo
+        with pytest.raises(ValueError, match="ECG decision"):
+            review.save_decision(pid, "eda", review.read_flags(pid, "eda")["flag_id"].iloc[0], "remove_peak")
+        sid = review.add_manual_decision(pid, "eda", "exclude_span", 200.0, "200-210")
+        review.clear_decision(pid, "eda", sid)
+        review.undo_last(pid, "eda")
+        assert review.eda_review_spans(pid)[1].values.tolist()[-1] == [200.0, 210.0]
+    finally:
+        shutil.rmtree(d)
+        shutil.copytree(backup, d)
+
+
 def test_full_analysis(synth):
     # like real use: every participant is reviewed before measures are computed
     from achi_pipeline import simulated_review

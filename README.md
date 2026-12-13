@@ -58,7 +58,7 @@ Real data are read from the `Data/` folder next to `ACHI_analysis/` (never writt
 |---|---|---|---|
 | 0 | `pipeline.inspect_participant(pid)` | Prints the files found, every session-log event per run, the decoded triggers, and how blocks were matched. Use it to set up `config.py`. | 1 |
 | 1 | `pipeline.run_all_preprocessing()` | Loads each recording; cleans ECG and EDA (a missing channel skips only that signal); detects signal loss, beats and artifacts; cuts baseline / MIST / post-task windows per run; writes review sheets and `qc_overview.png`. | 1–3 |
-| 2 | `review.ReviewApp(pid).show("ecg")` / `.show("eda")` | **You** check every flag against the raw signal and decide accept / add / remove / move peak / exclude span (ECG) or artefact / not artefact (EDA). You can also exclude whole segments with a reason. | 4 |
+| 2 | `review.ReviewApp(pid).show("ecg")` / `.show("eda")` | **You** go window by window (ECG 10 s, EDA 60 s): first the *flagged windows*, then optionally *all windows* to check unflagged signal too. Decide accept / add / remove / move peak / exclude span (ECG) or artefact / not artefact / exclude span (EDA); add your own edits where nothing was flagged; override or undo any decision. You can also exclude whole segments with a reason. | 4 |
 | 3 | `pipeline.run_all_compute()` | Applies your decisions and calculates all measures per run, then combines runs into one row per participant. Participants with unreviewed flags are skipped. | 5 |
 | 4 | `pipeline.analyse()` | Builds the participant and run tables, the ECG log, and runs the statistics, descriptives and demographics. | 6–7 |
 
@@ -78,7 +78,7 @@ After reading each file, fill in the last column: one or two sentences on what i
 | 4 | `triggers.py` | Turns the 3 digital trigger lines into events, pairs block start/end, **matches blocks to session-log events by timestamp**, builds the segment windows, and applies manual overrides. | |
 | 5 | `ecg.py` | ECG filtering, flatline (signal-loss) detection, R-peak detection, Lipponen & Tarvainen beat correction run separately between flatlines, the list of corrected beats, and the RR table with flags. | |
 | 6 | `eda.py` | 1 Hz low-pass, artifact flags (< 0.05 µS, slope > 10 µS/s, ±5 s padding), SCL/SCR split, SCR detection (onset-to-peak ≥ 0.05 µS). | |
-| 7 | `review.py` | Writes the review sheets, the interactive `ReviewApp`, applies decisions, % of each segment unusable (20% ECG rule), keep/exclude. | |
+| 7 | `review.py` | Writes the review sheets, the window-by-window `ReviewApp` (with decision log and undo), applies decisions, % of each segment unusable (20% ECG rule), keep/exclude. | |
 | 8 | `measures.py` | RMSSD (no differences across bad data), mean SCL, SCR frequency, phasic area per minute, change scores, recovery time, false-positive rates and counts; combines runs into one row per participant. | |
 | 9 | `stats.py` | H1 and manipulation check (paired t-tests), SCR, H2 (ANCOVA, t-tests, binomial and linear regressions), H3, order effects, descriptive and demographic tables. | |
 | 10 | `hgf.py` | Fits ν per participant (3-level binary HGF + prior-weighting response model), plus `parameter_recovery()`. | |
