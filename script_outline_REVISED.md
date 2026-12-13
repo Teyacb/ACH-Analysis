@@ -1,6 +1,6 @@
 # Script Outline (revised)
 
-Your current script outline (version of 14 Nov 2026), written out in the detail the code needs. Text marked **[CODE]** is something the code does that your outline doesn't say yet. Text marked **[DECIDE]** is a default the code picked where your outline leaves the choice open; the setting to change it is in `achi_pipeline/config.py`. The code in `achi_pipeline/` and `phsyiological_data_analysis.ipynb` implements this version.
+Your current script outline (version of 14 Nov 2026), written out in the detail the code needs. Text marked **[CODE]** is something the code does that your outline doesn't say yet. Text marked **[DECIDE]** is a default the code picked where your outline leaves the choice open; the setting to change it is in `achi_pipeline/config.py`. The code in `achi_pipeline/` and `physiological_data_analysis.ipynb` implements this version.
 
 ---
 

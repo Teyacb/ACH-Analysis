@@ -58,7 +58,7 @@ print(f"\nTotal: {n_flags} flags. At ~15-30 s per flag that is roughly "
 
 if args.review == "manual":
     print("\nStopped after stage 1. Next:\n"
-          "  1. open phsyiological_data_analysis.ipynb with USE_SYNTHETIC = True\n"
+          "  1. open physiological_data_analysis.ipynb with USE_SYNTHETIC = True\n"
           "  2. skip the stage 1 cell (already done) and review in the stage 2 cells\n"
           "  3. check yourself:  from achi_pipeline import simulated_review; simulated_review.score(pid)\n"
           "  4. run the stage 3 and 4 cells")

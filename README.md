@@ -32,7 +32,7 @@ python run_synthetic_demo.py      # 2. run the whole pipeline on them, with a si
 python -m pytest tests -q         # 3. run the 29 automated checks
 ```
 
-Then open **`phsyiological_data_analysis.ipynb`** in Jupyter Lab. With `USE_SYNTHETIC = True` (the default) it runs on the fake data, so you can try every step, including the interactive review, safely.
+Then open **`physiological_data_analysis.ipynb`** in Jupyter Lab. With `USE_SYNTHETIC = True` (the default) it runs on the fake data, so you can try every step, including the interactive review, safely.
 
 ## What's in this folder
 
@@ -42,7 +42,7 @@ ACHI_analysis/
 ├── requirements.txt                   list of Python packages to install
 ├── script_outline_REVISED.md          the analysis plan the code follows (your outline + the choices the code made)
 ├── decisions_and_changes.md          what you still have to decide, and what to change in your script
-├── phsyiological_data_analysis.ipynb  main notebook: run the analysis step by step
+├── physiological_data_analysis.ipynb  main notebook: run the analysis step by step
 ├── make_synthetic_data.py             creates synthetic_data/
 ├── run_synthetic_demo.py              runs everything on synthetic_data/, with a simulated reviewer
 ├── achi_pipeline/                     the code
