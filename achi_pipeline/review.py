@@ -969,8 +969,11 @@ class ReviewApp:
         if not self.signals.get(kind) or not _flags_path(self.pid, kind).exists():
             print(f"No {K} recorded for {self.pid}.")
             return
+        no_flags = False
+        if mode == "flagged" and not (review_windows(self.pid, kind)["n_flags"] > 0).any():
+            mode, no_flags = "all", True               # nothing flagged: go window by window through all
         color = _COLOR[kind]
-        all_decs = [d for d in (ECG_DECISIONS if kind == "ecg" else EDA_DECISIONS) if d]
+        all_decs =[d for d in (ECG_DECISIONS if kind == "ecg" else EDA_DECISIONS) if d]
         new_label = "➕ New artifact" if kind == "eda" else f"➕ New {K} edit here"
         help_items = "".join(f"<li><code>{d}</code>: {DECISION_HELP[kind][d]}</li>" for d in all_decs)
         header = w.HTML(
@@ -1059,6 +1062,9 @@ class ReviewApp:
                 f"flagged windows done {int((fl['status'] == 'done').sum())}/{len(fl)} &nbsp;·&nbsp; "
                 f"all windows done {int((allw['status'] == 'done').sum())}/{len(allw)}"
                 f" &nbsp;·&nbsp; your own edits: {int((flags['type'] == MANUAL_TYPE[kind]).sum())}")
+            if no_flags and not len(fl):
+                progress.value += (f"<br><i>Nothing was flagged in the {K}, so all windows are shown. Look "
+                                   f"through each one and press <b>Mark window checked</b>.</i>")
             slider.max = max(len(wins), 1)
             slider.value = min(slider.value, slider.max)
             st["busy"] = False

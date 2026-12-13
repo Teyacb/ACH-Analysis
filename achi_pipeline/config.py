@@ -11,7 +11,7 @@ from pathlib import Path
 # --------------------------------------------------------------------------
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 # Real data: the flat Data/ folder next to ACHI_analysis/ (no per-participant folders):
-#   Data/ACHI_2026_XXX_session-1_sessiondata.json   session log (trials are inside it)
+#   Data/ACHI_2026_XXX_session-1_sessiondata[-1].json   session log (trials are inside it)
 #   Data/ACHI_2026_XXX_....acq                       BIOPAC recording (when available)
 REAL_DATA_DIR = PROJECT_ROOT.parent / "Data"
 REAL_DERIVED_DIR = PROJECT_ROOT / "derived"
@@ -30,7 +30,9 @@ SEGMENT_OVERRIDES_FILE = DERIVED_DIR / "segment_overrides.csv"
 PARTICIPANT_ID_REGEX = r"ACHI_\d{4}_\d+"
 ACQ_GLOB = "**/*.acq"
 PHYSIO_CSV_GLOB = "**/*_physio.csv"     # synthetic stand-in for .acq
-SESSION_JSON_GLOB = "**/*sessiondata.json"
+# Matches both ..._sessiondata.json and ..._sessiondata-1.json (any suffix after "sessiondata").
+# If a participant has more than one match, only the first (alphabetical) is used and it is logged.
+SESSION_JSON_GLOB = "**/*sessiondata*.json"
 
 # --------------------------------------------------------------------------
 # Channels (matched case-insensitively by substring, first match wins)
