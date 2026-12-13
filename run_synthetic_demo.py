@@ -85,7 +85,7 @@ log = pd.concat([simulated_review.apply(pid, error_rate=args.error_rate) for pid
 log.to_csv(config.DERIVED_DIR / "simulated_review_log.csv", index=False)
 print("\nDecisions made:")
 print(pd.crosstab(log["signal"], log["decision"]).to_string())
-changes = log[log["decision"] != "accept"]
+changes = log[~log["decision"].isin(["accept", "is_artifact"])]
 print(f"\nExamples of corrections ({len(changes)} in total):")
 print(changes[["participant_id", "signal", "type", "time_s", "decision", "notes"]].head(12).round(2).to_string(index=False))
 mistakes = log[log["simulated_mistake"]]

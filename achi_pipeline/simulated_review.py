@@ -19,9 +19,9 @@ What the simulated reviewer "sees":
        - visible R with no peak  -> add_peak
        - interpolated beat where no QRS is visible (missed beat) -> accept
        - otherwise               -> accept (detection is right; RR change is real)
-  EDA  - square jump / contact loss          -> accept (it is an artefact)
+  EDA  - square jump / contact loss          -> is_artifact
        - smooth fast rise + slow recovery    -> not_artifact (genuine large SCR)
-       - unclear                             -> accept (conservative)
+       - unclear                             -> is_artifact (conservative)
   Segments: exclude the ECG with a reason when > 20% of the segment is unusable.
 """
 from __future__ import annotations
@@ -30,7 +30,7 @@ import numpy as np
 import pandas as pd
 
 from . import config as C
-from .review import MANUAL_ECG_EDIT, MANUAL_EDA_SPAN, add_eda_exclude_span, review_dir
+from .review import MANUAL_ECG_EDIT, MANUAL_EDA_SPAN, add_eda_exclude_span, read_flags, review_dir
 
 MATCH_S = 0.04      # a peak within 40 ms of a true R wave is "on" it
 SEARCH_S = 0.15     # tolerance used by apply_review to find the peak a flag refers to
@@ -134,9 +134,9 @@ def expected_decisions(pid) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
         if len(hit) and (hit["type"] == "genuine_large_scr").all():
             dec, note = "not_artifact", "smooth fast rise with slow recovery: genuine SCR"
         elif len(hit):
-            dec, note = "accept", f"artefact ({hit['type'].iloc[0].replace('_', ' ')})"
+            dec, note = "is_artifact", f"artefact ({hit['type'].iloc[0].replace('_', ' ')})"
         else:
-            dec, note = "accept", "unclear; treated as artefact (conservative)"
+            dec, note = "is_artifact", "unclear; treated as artefact (conservative)"
         eda_rows.append({"flag_id": f["flag_id"], "type": f["type"], "time_s": a, "decision": dec,
                          "new_time_s": "", "notes": note})
     # artefacts no flag covers (e.g. a jump below the slope limit): the reviewer sees them in
@@ -196,8 +196,8 @@ def apply(pid, error_rate: float = 0.05, seed: int = 0) -> pd.DataFrame:
     eda = eda[eda["type"] != MANUAL_EDA_SPAN]           # hand-added spans are re-added below
     for i, a in eda_ans[eda_ans["type"] != MANUAL_EDA_SPAN].iterrows():
         dec, note, mistake = a["decision"], a["notes"], False
-        if dec != "accept" and rng.random() < error_rate:
-            dec, note, mistake = "accept", "looks like an artefact", True
+        if dec != "is_artifact" and rng.random() < error_rate:
+            dec, note, mistake = "is_artifact", "looks like an artefact", True
         eda.loc[i, ["decision", "notes"]] = [dec, note]
         log.append({"participant_id": pid, "signal": "eda", "flag_id": a["flag_id"], "type": "eda_artifact",
                     "time_s": a["time_s"], "correct_decision": a["decision"], "decision": dec,
@@ -225,7 +225,7 @@ def score(pid) -> pd.DataFrame:
     d = review_dir(pid)
     rows = []
     for sig, ans in (("ecg", ecg_ans), ("eda", eda_ans)):
-        given = pd.read_csv(d / f"flags_{sig}.csv", keep_default_na=False)
+        given = read_flags(pid, sig)
         if sig == "ecg":
             given = given[given["type"] != MANUAL_ECG_EDIT]
         for (_, a), (_, g) in zip(ans.iterrows(), given.iterrows()):

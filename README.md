@@ -58,7 +58,7 @@ Real data are read from the `Data/` folder next to `ACHI_analysis/` (never writt
 |---|---|---|---|
 | 0 | `pipeline.inspect_participant(pid)` | Prints the files found, every session-log event per run, the decoded triggers, and how blocks were matched. Use it to set up `config.py`. | 1 |
 | 1 | `pipeline.run_all_preprocessing()` | Loads each recording; cleans ECG and EDA (a missing channel skips only that signal); detects signal loss, beats and artifacts; cuts baseline / MIST / post-task windows per run; writes review sheets and `qc_overview.png`. | 1–3 |
-| 2 | `review.ReviewApp(pid).show("ecg")` / `.show("eda")` | **You** go window by window (ECG 10 s, EDA 60 s): first the *flagged windows*, then optionally *all windows* to check unflagged signal too. Decide accept / add / remove / move peak / exclude span (ECG) or artefact / not artefact / exclude span (EDA); add your own edits where nothing was flagged; override or undo any decision. You can also exclude whole segments with a reason. | 4 |
+| 2 | `review.ReviewApp(pid).show("ecg")` / `.show("eda")` | **You** go window by window (ECG 10 s, EDA 60 s): first the *flagged windows*, then optionally *all windows* to check unflagged signal too. Decide accept / add / remove / move peak / exclude span (ECG) or is_artifact / not_artifact / exclude span (EDA); add your own edits where nothing was flagged; override or undo any decision. You can also exclude whole segments with a reason. | 4 |
 | 3 | `pipeline.run_all_compute()` | Applies your decisions and calculates all measures per run, then combines runs into one row per participant. Participants with unreviewed flags are skipped. | 5 |
 | 4 | `pipeline.analyse()` | Builds the participant and run tables, the ECG log, and runs the statistics, descriptives and demographics. | 6–7 |
 
@@ -124,8 +124,8 @@ The folder also has `participants.csv`, plus the answers, which the pipeline nev
 | Movement burst, 3–6 s of unreadable ECG | 1 per participant | `exclude_span` with `start-end` |
 | 70-s movement burst | 902, run-2 MIST | `exclude_span`; the segment then exceeds 20% and is excluded |
 | 70-s ECG dropout (flat line) | 901, run-2 post-task | `accept` (already excluded); segment just over 20% → excluded |
-| EDA jump (3–9 µS, 0.5–2 s) | 1 per participant | `accept` if flagged |
-| EDA lost contact (8 s at 0.02 µS) | 903 | `accept` |
+| EDA jump (3–9 µS, 0.5–2 s) | 1 per participant | `is_artifact` if flagged |
+| EDA lost contact (8 s at 0.02 µS) | 903 | `is_artifact` |
 | Genuine large SCR (~4 µS, ~1.5 s rise) | ~60% of participants | nothing: too slow to be flagged; it stays in the signal |
 
 ## Simulating the review

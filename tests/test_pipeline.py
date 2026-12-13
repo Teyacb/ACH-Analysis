@@ -339,7 +339,7 @@ def test_manual_peak_removal(synth):
     f["decision"] = "accept"
     f.to_csv(d / "flags_ecg.csv", index=False)
     e = pd.read_csv(d / "flags_eda.csv", keep_default_na=False)
-    e["decision"] = "accept"
+    e["decision"] = "is_artifact"
     e.to_csv(d / "flags_eda.csv", index=False)
     # the EDA jump the slope rule misses must be excluded, or stage 3 stops (split check)
     from achi_pipeline import simulated_review
@@ -421,6 +421,17 @@ def test_window_review_override_undo_and_manual_edits(synth):
         review.clear_decision(pid, "eda", sid)
         review.undo_last(pid, "eda")
         assert review.eda_review_spans(pid)[1].values.tolist()[-1] == [200.0, 210.0]
+
+        # EDA 'accept' is the old name of is_artifact: old sheets and old calls still work
+        fid = review.read_flags(pid, "eda").query("type != @review.MANUAL_EDA_SPAN").iloc[0]["flag_id"]
+        e = pd.read_csv(d / "flags_eda.csv", keep_default_na=False, dtype=str)
+        e.loc[e["flag_id"] == fid, "decision"] = "accept"
+        e.to_csv(d / "flags_eda.csv", index=False)
+        assert review.read_flags(pid, "eda").set_index("flag_id").at[fid, "decision"] == "is_artifact"
+        review.eda_review_spans(pid)
+        review.save_decision(pid, "eda", fid, "not_artifact")
+        review.save_decision(pid, "eda", fid, "accept")
+        assert pd.read_csv(d / "flags_eda.csv", dtype=str).set_index("flag_id").at[fid, "decision"] == "is_artifact"
     finally:
         shutil.rmtree(d)
         shutil.copytree(backup, d)
@@ -487,9 +498,9 @@ def test_simulated_reviewer_is_perfect_without_errors_and_improves_rmssd(synth):
 def test_simulated_mistakes_are_logged(synth):
     from achi_pipeline import simulated_review
     log = simulated_review.apply("ACHI_2026_905", error_rate=1.0)
-    needed = log["correct_decision"] != "accept"
+    needed = ~log["correct_decision"].isin(["accept", "is_artifact"])     # ECG / EDA "no change"
     assert log.loc[needed, "simulated_mistake"].all()
-    assert (log.loc[needed, "decision"] == "accept").all()
+    assert log.loc[needed, "decision"].isin(["accept", "is_artifact"]).all()
 
 
 def test_missing_eda_channel_skips_only_eda(synth, tmp_path):

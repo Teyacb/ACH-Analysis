@@ -172,6 +172,10 @@ These edits make your outline describe what the code does. Most add detail rathe
 
 ## Code changes log
 
+**13 Dec 2026**
+- **EDA review wording.** The EDA decision `accept` is renamed **`is_artifact`** (it means: the flag is right, remove it). Review sheets saved earlier that still say `accept` are read as `is_artifact`, so nothing has to be redone. ECG keeps `accept`.
+- In the EDA panel, the *Edit* option for marking something the computer missed is now called **➕ New artifact**, the *EDA decision* list shows only the decision names (the explanations are in the panel header), and `exclude_span` is explained as: remove this stretch of the signal, from a start time to an end time that you choose; you need it when the computer flagged an artefact but didn't cover all of it, or didn't flag it at all.
+
 **12 Dec 2026**
 - **Window-by-window review** (`review.ReviewApp`). Each analysis segment is cut into equal windows of about 10 s (ECG) or 60 s (EDA); EDA uses baseline and task only (`config.REVIEW_WINDOW_S`, with 2 s / 15 s of context shown either side, `REVIEW_CONTEXT_S`). Two modes: **Flagged windows** (only windows with a flag; do these first) and **All windows** (every window, to check unflagged signal too). In "All windows" a window can be marked *checked*, and it is saved in `review/windows_checked_<signal>.csv`. Only flags are needed for stage 3: checking every window stays optional.
 - **Own edits where nothing was flagged.** ECG: add / remove / move peak, exclude span (new flag type `manual_edit`). EDA: exclude span (`manual_span`, as before). These rows are kept when stage 1 is re-run, like the EDA ones already were.

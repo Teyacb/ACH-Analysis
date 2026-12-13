@@ -21,12 +21,13 @@ looked at in "All windows" mode are recorded in windows_checked_<signal>.csv.
 ECG decisions (heart beats):  accept | add_peak | remove_peak | move_peak | exclude_span
                 (new_time_s: the new peak time for add/move; for exclude_span either the
                  end time, or "start-end" to exclude an exact range, e.g. "512.4-518.0")
-EDA decisions (skin conductance):  accept (= is an artifact, removed) | not_artifact | exclude_span
+EDA decisions (skin conductance):  is_artifact (removed) | not_artifact (kept) | exclude_span
+                (sheets saved before this rename may say 'accept'; it is read as is_artifact)
                 (exclude_span: new_time_s = "start-end" for an exact range, or the end time,
                  or blank for the flag's own region. A missed artefact in a segment without
                  any EDA flag is added with add_eda_exclude_span(pid, start_s, end_s).)
                 Excluded spans are filled in before the stage-3 tonic / phasic split and
-                left out of every EDA measure, like accepted flags.
+                left out of every EDA measure, like is_artifact flags.
 Segment decisions: keep | exclude, with a reason. ECG segments where artefacts or
 corrected beats cover > ECG_EXCLUDE_PCT (20%) of the duration are always excluded.
 """
@@ -43,7 +44,8 @@ from .ecg import diff_peaks
 from .io_utils import participant_dir
 
 ECG_DECISIONS = ["", "accept", "add_peak", "remove_peak", "move_peak", "exclude_span"]
-EDA_DECISIONS = ["", "accept", "not_artifact", "exclude_span"]
+EDA_DECISIONS = ["", "is_artifact", "not_artifact", "exclude_span"]
+EDA_OLD_NAMES = {"accept": "is_artifact"}   # EDA "accept" was renamed is_artifact (Dec 2026)
 MANUAL_EDA_SPAN = "manual_span"      # flag type of a reviewer-added EDA exclude_span row
 MANUAL_ECG_EDIT = "manual_edit"      # flag type of a reviewer-added ECG decision (unflagged spot)
 MANUAL_TYPE = {"ecg": MANUAL_ECG_EDIT, "eda": MANUAL_EDA_SPAN}
@@ -60,9 +62,11 @@ DECISION_HELP = {
         "exclude_span": "ECG too noisy to fix beat by beat: drop this stretch (its beats are not used)",
     },
     "eda": {
-        "accept": "it is an artefact: removed from SCL / SCR measures",
+        "is_artifact": "it is an artefact: removed from SCL / SCR measures",
         "not_artifact": "it is real skin-conductance activity (e.g. a large SCR): keep it",
-        "exclude_span": "remove a stretch you choose (e.g. a jump the detector missed or under-covered)",
+        "exclude_span": "remove this stretch of the signal, from a start time to an end time that you "
+                        "choose. You need it when the computer flagged an artefact but didn't cover all "
+                        "of it, or didn't flag it at all.",
     },
 }
 EDA_SEGMENTS = ("baseline", "task")     # SCL and SCR frequency are not calculated post-task
@@ -368,7 +372,7 @@ def eda_review_spans(pid) -> tuple[pd.DataFrame, pd.DataFrame]:
     flags = pd.read_csv(review_dir(pid) / "flags_eda.csv", keep_default_na=False)
     if "new_time_s" not in flags:                   # sheet written before exclude_span existed
         flags["new_time_s"] = ""
-    dec = flags["decision"].astype(str).str.strip()
+    dec = flags["decision"].astype(str).str.strip().replace(EDA_OLD_NAMES)
     unknown = sorted(set(dec) - set(EDA_DECISIONS))
     if unknown:
         raise ValueError(f"{pid}: unknown EDA decision(s) {unknown} in flags_eda.csv")
@@ -420,6 +424,8 @@ def read_flags(pid, kind) -> pd.DataFrame:
     for c in ["flag_id", "type", "time_s", "end_s", "run_id", "segment"] + EDIT_COLS:
         if c not in f:
             f[c] = ""
+    if _check_kind(kind) == "eda":
+        f["decision"] = f["decision"].replace(EDA_OLD_NAMES)
     return f
 
 
@@ -526,6 +532,8 @@ def save_decision(pid, kind, flag_id, decision, new_time_s="", notes="", time_s=
     """Set or override the decision of one row of a review sheet (logged, so it can be undone).
     time_s may only be changed on a row you added by hand."""
     kind = _check_kind(kind)
+    if kind == "eda":
+        decision = EDA_OLD_NAMES.get(decision, decision)
     flags = read_flags(pid, kind)
     m = flags["flag_id"] == str(flag_id)
     if not m.any():
@@ -534,7 +542,7 @@ def save_decision(pid, kind, flag_id, decision, new_time_s="", notes="", time_s=
     manual = flags.at[i, "type"] == MANUAL_TYPE[kind]
     t = str(time_s).strip() if (manual and time_s not in (None, "")) else flags.at[i, "time_s"]
     nt = str(new_time_s).strip()
-    if decision in ("accept", "not_artifact", "remove_peak"):
+    if decision in ("accept", "is_artifact", "not_artifact", "remove_peak"):
         nt = ""                                      # not used by these decisions
     check_decision(kind, decision, nt, manual, t)
     before = _row_dict(flags.loc[i])
@@ -910,7 +918,7 @@ class ReviewApp:
             style = {"": ("orange", 0.35, "flag: to do"),
                      "not_artifact": ("limegreen", 0.2, "kept: not an artefact"),
                      "exclude_span": ("grey", 0.35, "excluded by you")}.get(
-                dec, ("tab:blue", 0.18, "removed: artefact (accept)" if kind == "eda" else "flag: decided"))
+                dec, ("tab:blue", 0.18, "removed: is_artifact" if kind == "eda" else "flag: decided"))
             if kind == "ecg" and dec == "exclude_span":
                 style = ("tab:blue", 0.18, "flag: decided")   # the grey span is drawn above
             pad = 0.03 if kind == "ecg" else 0.3
@@ -963,6 +971,7 @@ class ReviewApp:
             return
         color = _COLOR[kind]
         all_decs = [d for d in (ECG_DECISIONS if kind == "ecg" else EDA_DECISIONS) if d]
+        new_label = "➕ New artifact" if kind == "eda" else f"➕ New {K} edit here"
         help_items = "".join(f"<li><code>{d}</code>: {DECISION_HELP[kind][d]}</li>" for d in all_decs)
         header = w.HTML(
             f"<div style='border-left:8px solid {color};padding:6px 12px;background:#f6f6f6'>"
@@ -970,7 +979,7 @@ class ReviewApp:
             f"&nbsp;{SIGNAL_NAME[kind]}<br><span style='font-size:12px'>Decisions made in this panel only "
             f"change the {K}. {K} decisions:</span><ul style='margin:2px 0;font-size:12px'>{help_items}</ul>"
             f"<span style='font-size:12px'>Where nothing is flagged you can add: "
-            f"{', '.join(MANUAL_DECISIONS[kind])} (choose <i>New {K} edit here</i>).</span></div>")
+            f"{', '.join(MANUAL_DECISIONS[kind])} (choose <i>{new_label}</i> in Edit).</span></div>")
         wide, lab = w.Layout(width="820px"), {"description_width": "150px"}
         mode_w = w.ToggleButtons(options=[("Flagged windows", "flagged"), ("All windows", "all")],
                                  value=mode, description="Show", style={"description_width": "50px"})
@@ -1024,7 +1033,8 @@ class ReviewApp:
             sel = target.value
             manual = is_manual(sel)
             opts = MANUAL_DECISIONS[kind] if manual else all_decs
-            dec_w.options = [("— choose —", "")] + [(f"{d}  ({DECISION_HELP[kind][d]})", d) for d in opts]
+            dec_w.options = [("— choose —", "")] + [(d if kind == "eda" else f"{d}  ({DECISION_HELP[kind][d]})", d)
+                                                   for d in opts]
             if sel == NEW or sel is None:
                 dec_w.value, time_w.value, new_w.value, notes_w.value = "", "", "", ""
             else:
@@ -1077,10 +1087,10 @@ class ReviewApp:
                                show_t.to_html(index=False, border=0, classes="table"))
             else:
                 table.value = f"<i>Nothing flagged in this window. If the {K} looks fine, mark it checked; " \
-                              f"otherwise add a New {K} edit.</i>"
+                              f"otherwise add one with {new_label}.</i>"
             opts = [(f"#{r.flag_id}  {'your edit' if r.type == MANUAL_TYPE[kind] else r.type} at "
                      f"{_num(r.time_s):.2f} s   [{r.decision or 'TO DO'}]", r.flag_id) for r in rows.itertuples()]
-            opts.append((f"➕ New {K} edit here (where nothing is flagged)", NEW))
+            opts.append((new_label if kind == "eda" else f"{new_label} (where nothing is flagged)", NEW))
             st["busy"] = True
             target.options = opts
             ids = [v for _, v in opts]
@@ -1231,10 +1241,12 @@ class ReviewApp:
         add_eda_exclude_span(self.pid, start_s, end_s, notes)
 
     def accept_all_remaining(self, kind):
-        """Mark every undecided flag as 'accept' (use only after scanning them). Each is logged."""
+        """Mark every undecided flag as 'accept' (ECG) or 'is_artifact' (EDA); use only after
+        scanning them. Each is logged."""
         f = self.flags(kind)
+        dec = "is_artifact" if _check_kind(kind) == "eda" else "accept"
         for fid in f.loc[f["decision"].str.strip() == "", "flag_id"]:
-            save_decision(self.pid, kind, fid, "accept", notes="accepted in bulk")
+            save_decision(self.pid, kind, fid, dec, notes="accepted in bulk")
 
     def segment_table(self):
         return pd.read_csv(self.rdir / "segment_decisions.csv", keep_default_na=False)
